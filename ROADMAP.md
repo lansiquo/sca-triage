@@ -48,12 +48,13 @@ Start with Step 1. Its three items add evidence that `scan` can already derive f
 the lockfile inventory becomes a CycloneDX SBOM, the reachability levels become CycloneDX VEX
 statements, and a local file of malicious-package advisories is matched against the lockfile. None
 changes an exit code, what the gate fails on, the network calls the tool makes, or its
-dependencies, so none needs an owner decision, and each is tested offline with fixtures.
+dependencies, and each is tested offline with fixtures. F-1.1 and F-1.3 need no owner decision.
+F-1.2 is marked `Needs owner`; F-1.3 does not wait for it.
 
-Inside Step 1 the SBOM comes first because the VEX file names components the same way (package
-URLs), and the malicious-package flag reuses the same inventory. Steps 2 and later change what the
-gate fails on, add lockfile formats or add network sources; most of their items wait for an owner
-decision.
+Inside Step 1 the SBOM comes first because the VEX file refers to components by the identifiers
+the SBOM gives them, and the malicious-package flag reuses the same inventory. Steps 2 and later
+change what the gate fails on, add lockfile formats or add network sources; most of their items
+wait for an owner decision.
 
 ## Step 1: Standard evidence from a scan
 
@@ -69,8 +70,12 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
     and `specVersion` `1.5`, built from the lockfile inventory without running npm.
   - For the fixture `test/fixtures/project`, the document has one `components` entry per installed
     copy in the scan's `inventory`, each with `name`, `version`, a `purl` of the form
-    `pkg:npm/<name>@<version>` (scope percent-encoded) and a unique `bom-ref`.
+    `pkg:npm/<name>@<version>` (scope percent-encoded) and a `bom-ref`.
+  - Every `bom-ref` identifies one installed copy: it is derived from the copy's lockfile `path`,
+    and a test fails if two components in one document share a `bom-ref`.
   - For the fixture `test/fixtures/alias`, an aliased copy's `purl` uses the real package name.
+  - For a new fixture with two aliases of the same package and version, the document has two
+    components with the same `purl` and two different `bom-ref` values.
   - The exit status, console output and `--json` output of `scan` are the same with and without
     `--sbom`, shown by a test that compares them.
   - `--sbom` without a value exits 2, and `plan --sbom x` exits 2.
@@ -80,24 +85,30 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Out of scope: SPDX output; licence, hash or supplier fields; a separate `sbom` command;
   changing the SBOM that `fix` writes; signing the SBOM.
 - Touches: `bin/sca-triage.js`, a new `src/cyclonedx.js`, `test/cyclonedx.test.js`,
-  `test/cli.test.js`, `docs/usage.md`, `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`
+  `test/cli.test.js`, a new fixture under `test/fixtures/`, `docs/usage.md`, `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`
 - Size: M
 
 ### F-1.2 CycloneDX VEX from reachability verdicts
 
 - Status: planned
-- Why: every finding already carries a reachability level (`src/triage.js:158`), and
-  `docs/usage.md:43-51` defines which levels mean the code does not load the package, but `scan`
-  has no machine-readable way to state "not affected: vulnerable code not reachable".
+- Owner: Needs owner
+- Why: every finding already carries a reachability level (`src/triage.js:158`), but `scan` has no
+  standard machine-readable way to pass that evidence to tools that read VEX. Import analysis has
+  documented limits (`docs/usage.md:130-133`), so a level is evidence for triage, not proof that
+  a vulnerability cannot be exploited.
 - Acceptance:
   - `sca-triage scan <dir> --vex <file>` writes one CycloneDX 1.5 JSON document with a
-    `vulnerabilities` entry for every advisory of every finding, each with the advisory ID, its
-    source URL, and `affects[].ref` naming the affected copy by the package URL F-1.1 defines.
-  - A finding whose level is `not-imported` gets `analysis.state` `not_affected` and
-    `analysis.justification` `code_not_reachable`.
-  - A finding at any other level (`imported`, `named`, `via-imported`, `config-only`,
-    `test-only`) gets `analysis.state` `in_triage` and no justification; a test fails if any of
-    these levels produces `not_affected`.
+    `vulnerabilities` entry for every advisory of every finding, each with the advisory ID and
+    its source URL.
+  - The document has a `components` entry for every affected copy, with the `bom-ref` and `purl`
+    F-1.1 gives that copy. Every `affects[].ref` equals the `bom-ref` of a component in the same
+    document; a test fails on a reference that matches none.
+  - For the F-1.1 fixture with two aliases of the same package and version, the two copies are
+    two components with different `bom-ref` values and the same `purl`, and each `affects[].ref`
+    names exactly one of them.
+  - A finding at every level (`imported`, `named`, `via-imported`, `config-only`, `test-only`,
+    `not-imported`) gets `analysis.state` `in_triage` and no `analysis.justification`; a test
+    fails if any level produces `not_affected`.
   - Every `analysis.detail` states the reachability level and that the analysis is import-level,
     not a call graph.
   - No finding is omitted: the number of distinct finding-and-advisory pairs in the VEX file equals
@@ -106,8 +117,8 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
     `--vex`; `--vex` and `--sbom` can be combined.
   - `docs/usage.md` documents the mapping and its limit (`docs/usage.md:130-133`), and
     `npm test` passes offline.
-- Out of scope: reading VEX as input; OpenVEX or CSAF formats; `exploitable` or `resolved`
-  statements; any change to ranking or to what the gate fails on.
+- Out of scope: reading VEX as input; OpenVEX or CSAF formats; `not_affected`, `exploitable` or
+  `resolved` statements; any change to ranking or to what the gate fails on.
 - Touches: `bin/sca-triage.js`, `src/cyclonedx.js`, `test/cyclonedx.test.js`, `test/cli.test.js`,
   `docs/usage.md`, `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`
 - Size: M
