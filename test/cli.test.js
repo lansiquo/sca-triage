@@ -231,8 +231,9 @@ test('scan exits 2 and writes no SBOM when the scan fails', async (t) => {
   for (const [name, content, message] of [
     ['notjson', 'nope', /notjson\.json: not valid JSON/],
     ['dupkey', '{"id":"MAL-1","modified":"x","id":"GHSA-1"}', /duplicate key "id"/],
-    // A file name with an escape sequence and a workflow command after a line break.
-    ['escape\u001b[2J\n::error::x', 'nope', /escape \[2J\n {2}::error::x\.json: not valid JSON/], // continuation lines are indented
+    // A file name with an escape sequence and a workflow command after a line break (Windows
+    // doesn't allow control characters or ":" in file names, so it can't have this file).
+    ...(process.platform === 'win32' ? [] : [['escape\u001b[2J\n::error::x', 'nope', /escape \[2J\n {2}::error::x\.json: not valid JSON/]]), // continuation lines are indented
   ]) {
     const folder = join(dir, `case-${hostile.length}`);
     mkdirSync(folder);

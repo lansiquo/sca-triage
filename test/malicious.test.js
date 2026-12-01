@@ -151,7 +151,7 @@ test('symlinks, missing folders and files in place of folders fail closed', (t) 
   const nested = tempDir(t);
   mkdirSync(join(nested, 'npm'));
   symlinkSync(outside, join(nested, 'npm', 'elsewhere'), 'dir');
-  assert.throws(() => loadMaliciousAdvisories(nested), /npm\/elsewhere is a symbolic link/);
+  assert.throws(() => loadMaliciousAdvisories(nested), /npm[\\/]elsewhere is a symbolic link/);
   assert.throws(() => loadMaliciousAdvisories(join(dir, 'missing')), /does not exist/);
   assert.throws(() => loadMaliciousAdvisories(join(dir, 'ok.json')), /is not a directory/);
   const tooDeep = tempDir(t);
