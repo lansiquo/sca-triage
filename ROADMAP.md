@@ -62,7 +62,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 
 ### F-1.1 CycloneDX SBOM from the lockfile inventory
 
-- Status: planned
+- Status: done
 - Why: `src/fix.js:460` produces a CycloneDX SBOM only during `fix`, by running `npm sbom`; `scan`
   already builds the full installed inventory (`src/triage.js:213`) but cannot write it as an SBOM.
 - Acceptance:
@@ -125,7 +125,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 
 ### F-1.3 Malicious-package flag from local OSV advisories
 
-- Status: planned
+- Status: done
 - Why: the only advisory source is the npm registry's bulk endpoint (`src/advisories.js:1-3`), and
   `ARCHITECTURE.md:117` lists vulnerabilities missing from that database as out of scope, so a
   lockfile entry known to be malicious is reported only if that feed happens to carry it.
