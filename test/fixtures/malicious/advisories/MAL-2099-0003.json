@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.5.0",
+  "id": "MAL-2099-0003",
+  "modified": "2099-01-01T00:00:00Z",
+  "summary": "Malicious code in odd-lib (npm), with a range this tool cannot read",
+  "affected": [
+    { "package": { "ecosystem": "npm", "name": "odd-lib" }, "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "not-a-version" }] }] }
+  ]
+}
