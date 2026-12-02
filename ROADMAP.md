@@ -165,30 +165,34 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Status: planned
 - Owner: Needs owner
 - Why: F-1.2 gives every finding `analysis.state` `in_triage`, because a reachability level is
-  evidence for triage, not proof (`docs/usage.md:167-170`). A copy that no scanned file loads gets
-  the level `not-imported` (`src/reachability.js:577-579`), the strongest evidence the scan holds,
-  but a tool that reads VEX sets a vulnerability aside only on a `not_affected` statement, so that
-  evidence does not reach it. A `not_affected` statement is a security claim other tools act on,
-  so it is limited to the cases the scan can prove.
+  evidence for triage, not proof (`docs/usage.md:167-170`). A tool that reads VEX sets a
+  vulnerability aside on a `not_affected` statement, so a wrong statement hides a vulnerability
+  that can be exploited. No level the scan reports today is proof: the level `not-imported` only
+  means the scan found no import of the copy (`src/reachability.js:577-579`), and the scan does
+  not see every way a project loads code (`docs/usage.md:167-170`). This item therefore starts
+  with a definition and tests, and writes `not_affected` only where they hold.
 - Acceptance:
-  - `sca-triage scan <dir> --vex <file> --vex-not-affected` writes the F-1.2 document, except that
-    a finding gets `analysis.state` `not_affected` and `analysis.justification`
-    `code_not_reachable` (the CycloneDX 1.5 value for the VEX justification
-    `vulnerable_code_not_in_execute_path`) when the scan proves it unreachable.
-  - "Proves unreachable" means all three hold: the finding's level is `not-imported`; the scan
-    skipped no source file (the `skipped` list of `findImports`, `src/reachability.js:514-515`,
-    is empty); and no scanned source file has a `require()`, `import()` or `createRequire()` load
-    whose package name is not a string literal.
-  - A finding at any other level (`imported`, `named`, `via-imported`, `config-only`, `test-only`)
-    stays `in_triage` with no `analysis.justification`, shown by a test for each level.
-  - With a fixture in which a source file is skipped for its size, and with a fixture in which a
-    source file loads a package by a name built at runtime, every statement is `in_triage`, shown
-    by a test for each.
-  - A test fails if any statement has a justification other than `code_not_reachable`, or has
-    `not_affected` without it.
-  - Every `not_affected` statement's `analysis.detail` states the level, that the analysis is
-    import-level, not a call graph, and that a package named only in a file that is not scanned
-    source is not seen (`docs/usage.md:167-170`).
+  - Before any code path writes `not_affected`, `docs/usage.md` carries a written definition of
+    "unreachable" that covers every way Node can load code, each named in the definition: static
+    and dynamic imports and requires of packages (`import`, `import()`, `require()`,
+    `createRequire()`, with literal and computed names); relative paths of any file name,
+    extension or folder; package entry points (`main`, `exports`, `imports`, `bin` and subpaths);
+    and code the project generates or bundles. For each load path the definition says whether the
+    scan follows it.
+  - A finding gets `not_affected` only when the definition holds for it. Any load path the scan
+    cannot follow, anywhere in the project, keeps the statement `in_triage` with no
+    `analysis.justification`.
+  - For each load path named in the definition there is an adversarial fixture in which the
+    vulnerable package is loaded through that path, and a test showing that its statement is
+    `in_triage`. A test fails if a load path in the definition has no fixture.
+  - No `not_affected` statement ships until the owner decision for this item is recorded by its
+    ID in the pull request that builds it.
+  - `sca-triage scan <dir> --vex <file> --vex-not-affected` writes the F-1.2 document; a
+    `not_affected` statement carries `analysis.justification` `code_not_reachable` (the
+    CycloneDX 1.5 value for the VEX justification `vulnerable_code_not_in_execute_path`). A test
+    fails if any statement has another justification, or has `not_affected` without it.
+  - Every `not_affected` statement's `analysis.detail` names the definition it rests on and
+    states that the analysis is import-level, not a call graph.
   - Without `--vex-not-affected`, every statement is `in_triage`, as F-1.2 requires, shown by a
     test that runs the same fixture with and without the option.
   - No finding is omitted: the number of distinct finding-and-advisory pairs in the VEX file equals
@@ -196,15 +200,14 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
   - The exit status, console output and `--json` output of `scan` are the same with and without
     the option; `--vex-not-affected` without `--vex` exits 2, and `plan --vex-not-affected`
     exits 2.
-  - `docs/usage.md` states the three conditions and the limit that remains, `npm test` passes
-    offline, and `package.json` still has no `dependencies` field.
-- Out of scope: `not_affected` for `config-only` or `test-only` findings; any other justification;
-  `exploitable` or `resolved` statements; call-graph analysis; making the option the default; any
-  change to ranking or to what the gate fails on; reading VEX as input; OpenVEX or CSAF formats.
+  - `npm test` passes offline, and `package.json` still has no `dependencies` field.
+- Out of scope: any other justification; `exploitable` or `resolved` statements; call-graph
+  analysis; making the option the default; any change to ranking or to what the gate fails on;
+  reading VEX as input; OpenVEX or CSAF formats.
 - Touches: `bin/sca-triage.js`, `src/cyclonedx.js`, `src/reachability.js`, `src/triage.js`,
-  `test/cyclonedx.test.js`, `test/reachability.test.js`, `test/cli.test.js`, a new fixture under
+  `test/cyclonedx.test.js`, `test/reachability.test.js`, `test/cli.test.js`, new fixtures under
   `test/fixtures/`, `docs/usage.md`, `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CHANGELOG.md`
-- Size: M
+- Size: L
 
 ## Step 2: A gate teams can keep switched on
 
