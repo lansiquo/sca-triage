@@ -1,0 +1,1 @@
+{ "name": "alias-twice-fixture", "version": "1.0.0", "private": true, "dependencies": { "a": "npm:lodash@4.17.20", "b": "npm:lodash@4.17.20" } }

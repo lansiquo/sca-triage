@@ -86,11 +86,23 @@ export function upgradeText(f, esc = plain) {
   return `${esc(f.version)} -> ${f.fix.target}${f.fix.crossesMajor ? ' (major upgrade)' : ''}${f.direct ? '' : ' (override)'}${f.fix.verified === false ? ' (unverified: not auto-applied)' : ''}`;
 }
 
+// Scan output with --malicious-advisories: installed copies that match a MAL- advisory.
+// Absent (undefined) without the option, so the output is unchanged.
+function maliciousLines(matches) {
+  if (!matches) return [];
+  if (!matches.length) return ['Malicious packages: no installed copy matches the advisories.'];
+  return [
+    `Malicious packages (${matches.length} match${matches.length === 1 ? '' : 'es'}; remove or replace them, the gate does not check them):`,
+    ...matches.map((m) => `  ${plain(m.id)} ${plain(displayName({ package: m.name, installedAs: m.installedAs }))}@${plain(m.version)} at ${plain(m.path)}${m.summary ? `: ${plain(m.summary)}` : ''}`),
+  ];
+}
+
 export function formatTable(result) {
   const lines = [];
   const s = result.summary;
   lines.push(`${lineStart(result.project)}: ${result.packagesScanned} packages scanned, ${result.findings.length} vulnerable (P1: ${s.P1}, P2: ${s.P2}, P3: ${s.P3})`);
   for (const w of result.warnings || []) lines.push(`warning: ${plain(w)}`);
+  lines.push(...maliciousLines(result.malicious));
   if (!result.findings.length) {
     lines.push('No known vulnerabilities in the installed versions.');
     return lines.join('\n');
@@ -145,6 +157,13 @@ export function formatMarkdown(before, after, extras = {}) {
     '',
     table(before),
   ];
+  if (before.malicious) {
+    out.push('', '## Malicious packages', '');
+    out.push(...(before.malicious.length
+      ? ['| Advisory | Package | Path | Summary |', '|---|---|---|---|', ...before.malicious.map((m) =>
+        `| ${escapeMarkdown(m.id)} | ${codeSpan(`${displayName({ package: m.name, installedAs: m.installedAs })}@${m.version}`)} | ${codeSpan(m.path)} | ${escapeMarkdown(m.summary ?? '')} |`)]
+      : ['_No installed copy matches the malicious-package advisories._']));
+  }
   const warnings = [...new Set([...(before.warnings || []), ...(after?.warnings || [])])];
   if (warnings.length) out.push('', '## Warnings', '', ...warnings.map((w) => `- ${escapeMarkdown(w)}`));
   if (extras.failure) {

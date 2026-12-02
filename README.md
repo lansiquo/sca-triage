@@ -58,6 +58,7 @@ full commit SHA for the strictest supply-chain safety.
 
 ```text
 sca-triage scan [dir] [--json] [--markdown <file>] [--fail-on P1|P2|P3|none]
+                [--sbom <file>] [--malicious-advisories <dir>]
 sca-triage plan [dir] [--min-priority P1|P2|P3] [--allow-major]
 sca-triage fix  [dir] [--min-priority P1|P2|P3] [--allow-major] [--evidence <dir>] [--no-tests]
 sca-triage --version

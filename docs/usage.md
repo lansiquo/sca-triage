@@ -25,6 +25,8 @@ files. They don't need `node_modules`. `fix` changes the project: read
 | `--fail-on P1\|P2\|P3\|none` | `scan` | The lowest priority that fails the scan. The default is `P1`. |
 | `--json` | `scan` | Prints the full result as JSON. |
 | `--markdown <file>` | `scan` | Also writes the findings table as Markdown. |
+| `--sbom <file>` | `scan` | Also writes a CycloneDX 1.5 SBOM of every installed copy. See [SBOM](#sbom). |
+| `--malicious-advisories <dir>` | `scan` | Lists installed copies that match the malicious-package advisories in this folder. See [Malicious packages](#malicious-packages). |
 | `--min-priority P1\|P2\|P3` | `plan`, `fix` | Covers only findings at this priority or higher. By default every priority is covered. |
 | `--allow-major` | `plan`, `fix` | Also applies major upgrades. Without it, `plan` and `fix` list them for you to review first. |
 | `--evidence <dir>` | `fix` | Saves the evidence folder here instead of the default. |
@@ -52,6 +54,41 @@ Each finding gets a reachability level. Three count as loaded:
 
 The check covers `require`, `import`, `export … from`, dynamic `import()` and `createRequire()`
 across JS, TS, JSX/TSX, Vue, Svelte and Astro sources. It follows workspaces and aliased packages.
+
+## SBOM
+
+`scan --sbom <file>` writes a CycloneDX 1.5 JSON SBOM built from `package-lock.json`, without
+running npm. It has one `components` entry for each installed copy (each `node_modules` entry in
+the lockfile), with `name`, `version`, a `purl` such as `pkg:npm/%40scope/name@1.0.0` and a
+`bom-ref`. The `bom-ref` is the copy's lockfile path, so two copies of the same package and version
+get the same `purl` but different `bom-ref` values. An aliased copy (`"foo": "npm:lodash@4.17.20"`)
+is listed under its real name, `lodash`. Workspace folders are not components. A git, file or URL
+dependency with no version gets a `purl` without a version.
+
+The SBOM has no licence, hash or supplier fields. `--sbom` changes neither the exit code nor the
+other output. If the scan fails, it exits with code 2 and writes no SBOM.
+
+## Malicious packages
+
+`scan --malicious-advisories <dir>` reads OSV advisory files from a folder you supply, such as a
+copy of the [OpenSSF malicious-packages](https://github.com/ossf/malicious-packages) records. It
+downloads nothing and makes no extra network request.
+
+- Every `.json` file in the folder and its subfolders is read. Other files are ignored.
+- A record counts when its `id` starts with `MAL-` and an `affected` entry has ecosystem `npm`.
+- An installed copy matches by its real package name (the alias target), and by a version in
+  `versions` or a `SEMVER` range (`introduced`, `fixed`, `last_affected`, `limit`).
+- A range the tool can't read, or one of another type, counts as a match, with a warning. So does
+  an entry with no versions and no ranges.
+- A copy matches whatever its reachability level.
+
+Matches are listed under "Malicious packages" in the console and Markdown output, and in the
+`malicious` list of `--json` (`name`, `installedAs`, `version`, `path`, `id` and `summary`). They
+don't change the exit code: the gate still follows `--fail-on`.
+
+The scan stops with exit code 2 when the folder doesn't exist or has no `.json` file, when it
+contains a symbolic link, or when a file is larger than 2 MB, isn't UTF-8 JSON, repeats a key,
+is nested more than 64 levels deep, or isn't an OSV record.
 
 ## Fix your project
 
@@ -123,7 +160,7 @@ and the contents of the evidence folder in full.
 |---|---|---|
 | 0 | No finding meets `--fail-on` | Plan shown, or upgrades applied and tests passed (or marked unverified) |
 | 1 | A finding meets `--fail-on` | Tests failed after the upgrade |
-| 2 | Usage or input error: bad option, more than one directory, missing, v1, malformed or out-of-date lockfile, invalid `SCA_TRIAGE_REGISTRY`, registry error or malformed response | Same, plus a failed install, an install that didn't produce the planned versions (rolled back), or a failed rescan |
+| 2 | Usage or input error: bad option, more than one directory, missing, v1, malformed or out-of-date lockfile, invalid `SCA_TRIAGE_REGISTRY`, registry error or malformed response, unreadable or malformed `--malicious-advisories` folder | Same, plus a failed install, an install that didn't produce the planned versions (rolled back), or a failed rescan |
 
 ## Scope and limits
 

@@ -41,6 +41,8 @@ flowchart TD
 | `src/semver.js` | Version parsing and comparison, advisory ranges (`satisfies`) and npm dependency specs such as `^`, `~` and x-ranges (`acceptsVersion`). |
 | `src/triage.js` | Turns the inventory, advisories and import evidence into findings: reachability level, P1–P3 and the smallest safe target for each copy. |
 | `src/fix.js` | `plan` and `fix`: plans pins and overrides, lists the upgrades that need a manual change, runs npm, checks the installed versions, runs the tests, rescans, writes the evidence folder and rolls back a failed install. |
+| `src/cyclonedx.js` | `scan --sbom`: the CycloneDX 1.5 SBOM, one component per installed copy, with the copy's lockfile path as its `bom-ref`. |
+| `src/malicious.js` | `scan --malicious-advisories`: reads local OSV `MAL-` advisory files and lists the installed copies they match. |
 | `src/report.js` | Console output, the Markdown findings table and `REPORT.md`; escapes untrusted names and paths. |
 | `action.yml` | Composite GitHub Action: runs `scan` with `--fail-on` (default `P1`) and adds the Markdown table to the job summary. |
 
@@ -48,9 +50,9 @@ flowchart TD
 
 | | `scan` | `plan` | `fix` |
 |---|---|---|---|
-| Reads | Manifests, lockfile, source | Same | Same |
+| Reads | Manifests, lockfile, source, and the `--malicious-advisories` folder | Manifests, lockfile, source | Same |
 | Network | npm registry | npm registry | npm registry and npm installs |
-| Writes | Only `--markdown <file>` | Nothing | `package.json` files, `package-lock.json`, `node_modules`, evidence folder |
+| Writes | Only `--markdown <file>` and `--sbom <file>` | Nothing | `package.json` files, `package-lock.json`, `node_modules`, evidence folder |
 | Runs project code | No | No | `npm test` before and after, unless `--no-tests` or there is no `test` script. npm reads the project's `.npmrc`; install scripts are off and `git` is always the system one |
 | Exit codes | 0 below `--fail-on`, 1 at or above, 2 error | 0, or 2 on error | 0 tests pass or unverified, 1 tests fail after the upgrade, 2 error, failed install or install check (rolled back), or failed rescan |
 
@@ -94,7 +96,7 @@ The JSON inventory includes the installed nodes and dependency paths used to che
 
 ## Failure handling
 
-- **Fail closed.** A registry error after retries, or a response that is not the documented shape, stops the command with exit code 2; it never becomes "no advisories". An advisory range the tool cannot parse counts as vulnerable, with a warning. Import detection leans toward "loaded" when unsure, since a missed import would hide a reachable vulnerability below the gate.
+- **Fail closed.** A registry error after retries, or a response that is not the documented shape, stops the command with exit code 2; it never becomes "no advisories". An advisory range the tool cannot parse counts as vulnerable, with a warning. In a malicious-package advisory, a range it cannot read counts as a match, with a warning, and a folder or file it cannot read exactly as written stops the scan with exit code 2. A failed scan writes no SBOM. Import detection leans toward "loaded" when unsure, since a missed import would hide a reachable vulnerability below the gate.
 - **Install check.** After the installs, every manifest and package that used a planned copy must resolve to the target, as the same registry package. If not (npm kept an old copy, or resolved an alias to another package), the install counts as failed and is rolled back before the tests.
 - **Rollback.** If an install step, the install check, or anything else before the post-upgrade tests, fails, `fix` restores `package.json`, every workspace manifest a pin targeted and `package-lock.json`, records the failed command in `REPORT.md` and exits 2. `node_modules` is not restored; run `npm ci`.
 - **Failing tests** after a clean upgrade keep the changes and exit 1, with both test logs in the evidence folder. If the tests also failed before the upgrade, the output says so, since the failure may not be caused by the upgrade.

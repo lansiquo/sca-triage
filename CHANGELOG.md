@@ -7,6 +7,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **CycloneDX SBOM from `scan` (`--sbom <file>`).** `sca-triage scan . --sbom sbom.json` writes
+  a CycloneDX 1.5 JSON SBOM built from `package-lock.json`, without running npm: one component
+  per installed copy, with `name`, `version`, a `purl` (`pkg:npm/%40scope/name@1.0.0`, under the
+  real name for an aliased copy) and a `bom-ref` that is the copy's lockfile path, so two copies of
+  one package and version stay apart. The exit code and the other output don't change, and a
+  failed scan exits with code 2 and writes no SBOM. `plan` and `fix` reject the option. [F-1.1]
+- **Malicious-package flag from local OSV advisories (`--malicious-advisories <dir>`).** `scan`
+  reads the OSV files in a folder you supply, with no download, and lists every installed copy
+  that a `MAL-` record for npm names, by real package name and by `versions` or a `SEMVER` range,
+  in a "Malicious packages" section of the console and Markdown output and a `malicious` list in
+  `--json`. A range it can't read counts as a match, with a warning. Matches don't change the exit
+  code; the gate still follows `--fail-on`. A missing folder, a symbolic link in it, or a file over
+  2 MB, not UTF-8 JSON, with a repeated key, nested over 64 levels or not an OSV record exits 2.
+  [F-1.3]
+
 ### Changed
 - **README: shorter and easier to follow.** It is now about half as long, at under 900 words. It
   opens with what the tool does, its status, the npm and GitHub Action quick start, the common

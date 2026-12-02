@@ -1,0 +1,9 @@
+{
+  "schema_version": "1.5.0",
+  "id": "MAL-2099-0002",
+  "modified": "2099-01-01T00:00:00Z",
+  "summary": "Malicious code in typo-lib (npm)",
+  "affected": [
+    { "package": { "ecosystem": "npm", "name": "typo-lib" }, "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "3.0.0" }, { "fixed": "3.2.0" }] }] }
+  ]
+}

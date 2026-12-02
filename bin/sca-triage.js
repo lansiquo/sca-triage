@@ -6,10 +6,13 @@ import { resolve, join } from 'node:path';
 import { writeFileSync, readFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { triage, gateFails } from '../src/triage.js';
 import { planFixes, applyFixes, pinCommands, targetLabel } from '../src/fix.js';
+import { toCycloneDx } from '../src/cyclonedx.js';
+import { loadMaliciousAdvisories, matchMalicious } from '../src/malicious.js';
 import { formatTable, formatMarkdown, formatTestsLine, displayName, plain, lineStart, formatBundled, formatManual, formatMajor } from '../src/report.js';
 
 const HELP = `Usage:
   sca-triage scan [dir] [--json] [--markdown <file>] [--fail-on P1|P2|P3|none]
+                  [--sbom <file>] [--malicious-advisories <dir>]
   sca-triage plan [dir] [--min-priority P1|P2|P3] [--allow-major]
   sca-triage fix  [dir] [--min-priority P1|P2|P3] [--allow-major] [--evidence <dir>] [--no-tests]
   sca-triage --version
@@ -18,7 +21,10 @@ scan   Find known vulnerabilities in the dependency tree locked in
        package-lock.json (v2/v3), ranked by severity and whether your code loads
        the package. Exit code 1 when a finding meets --fail-on (default P1), so
        it works as a CI gate. --json prints the full result; --markdown writes
-       the findings table to a file.
+       the findings table to a file; --sbom writes a CycloneDX 1.5 SBOM of
+       every installed copy. --malicious-advisories lists installed copies that
+       match OSV MAL- advisory files you supply in a local folder (no download;
+       matches don't change the exit code).
 plan   Dry run: show the smallest safe upgrade for each finding (all
        priorities unless --min-priority is set). Changes nothing. Major
        upgrades are listed, and planned only with --allow-major.
@@ -48,7 +54,7 @@ function parseArgs(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-tests') opts.noTests = true;
     else if (a === '--allow-major') opts.allowMajor = true;
-    else if (['--fail-on', '--min-priority', '--evidence', '--markdown'].includes(a)) {
+    else if (['--fail-on', '--min-priority', '--evidence', '--markdown', '--sbom', '--malicious-advisories'].includes(a)) {
       const value = argv[++i];
       if (!value || value.startsWith('-')) throw new Error(`${a} requires a value`);
       opts[a.slice(2)] = value;
@@ -60,12 +66,31 @@ function parseArgs(argv) {
 }
 
 const VALID = new Set(['P1', 'P2', 'P3', 'none']);
+const packageVersion = () => JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+async function scan(dir, opts) {
+  const failOn = opts['fail-on'] || 'P1';
+  if (!VALID.has(failOn)) throw new Error(`--fail-on must be one of ${[...VALID].join(', ')}`);
+  // Read before the registry is asked anything: a bad advisory folder stops the scan first.
+  const malicious = opts['malicious-advisories'] ? loadMaliciousAdvisories(resolve(opts['malicious-advisories'])) : null;
+  const result = await triage(dir);
+  if (malicious) {
+    result.warnings.push(...malicious.warnings);
+    result.malicious = matchMalicious(result.inventory, malicious, result.warnings);
+  }
+  if (opts.sbom) writeFileSync(opts.sbom, JSON.stringify(toCycloneDx(result, packageVersion()), null, 2) + '\n');
+  if (opts.markdown) writeFileSync(opts.markdown, formatMarkdown(result, null));
+  process.stdout.write((opts.json ? JSON.stringify(result, null, 2) : formatTable(result)) + '\n');
+  const fails = gateFails(result, failOn);
+  if (!opts.json) process.stdout.write(`\nGate (--fail-on ${failOn}): ${fails ? 'FAIL' : 'pass'}\n`);
+  return fails ? 1 : 0;
+}
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const [command, dirArg] = opts._;
   if (opts.version) {
-    process.stdout.write(`${JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version}\n`);
+    process.stdout.write(`${packageVersion()}\n`);
     return 0;
   }
   if (opts.help || opts.h || !command) {
@@ -77,7 +102,7 @@ async function main() {
   }
   const dir = resolve(dirArg || '.');
   const allowed = {
-    scan: new Set(['json', 'markdown', 'fail-on']),
+    scan: new Set(['json', 'markdown', 'fail-on', 'sbom', 'malicious-advisories']),
     plan: new Set(['min-priority', 'dryRun', 'allowMajor']),
     fix: new Set(['min-priority', 'dryRun', 'apply', 'evidence', 'noTests', 'allowMajor']),
   };
@@ -89,16 +114,7 @@ async function main() {
     throw new Error('--min-priority must be one of P1, P2, P3');
   }
 
-  if (command === 'scan') {
-    const failOn = opts['fail-on'] || 'P1';
-    if (!VALID.has(failOn)) throw new Error(`--fail-on must be one of ${[...VALID].join(', ')}`);
-    const result = await triage(dir);
-    if (opts.markdown) writeFileSync(opts.markdown, formatMarkdown(result, null));
-    process.stdout.write((opts.json ? JSON.stringify(result, null, 2) : formatTable(result)) + '\n');
-    const fails = gateFails(result, failOn);
-    if (!opts.json) process.stdout.write(`\nGate (--fail-on ${failOn}): ${fails ? 'FAIL' : 'pass'}\n`);
-    return fails ? 1 : 0;
-  }
+  if (command === 'scan') return scan(dir, opts);
 
   if (command === 'plan' || command === 'fix') {
     const dryRun = command === 'plan' || opts.dryRun;
