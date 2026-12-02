@@ -52,13 +52,21 @@ Step 1 is the current step. Its items add evidence that `scan` can derive from d
 F-1.1 and F-1.3 are done: the lockfile inventory becomes a CycloneDX SBOM, and a local folder of
 malicious-package advisories is matched against the lockfile. F-1.2 is next: the reachability
 levels become CycloneDX VEX statements. It is marked `Needs owner`, and that decision is made.
-F-1.4 follows F-1.2, is marked `Needs owner` and waits for its own decision. No Step 1 item changes
+F-1.5 follows F-1.2: a withdrawn advisory stops matching, and the output states what advisory
+data was checked. F-1.4 is dropped from Step 1: its work moves to Step 8 as F-8.2, is still marked
+`Needs owner` and still waits for its own decision. No Step 1 item changes
 an exit code, what the gate fails on, the network calls the tool makes, or its dependencies, and
 each is tested offline with fixtures.
 
 Inside Step 1 the SBOM came first because the VEX file refers to components by the identifiers
-the SBOM gives them, and the malicious-package flag reuses the same inventory. F-1.4 comes last
-because it changes statements that F-1.2 writes. Steps 2 and later
+the SBOM gives them, and the malicious-package flag reuses the same inventory. F-1.5 comes before
+Step 2 because F-2.3 would fail the gate on these matches, and a withdrawn record should stop
+matching first.
+
+Steps 2 and 3 come before any `not_affected` statement: accepted risks, fuller SBOM content and a
+pull-request gate make the gate usable day to day, and a statement stronger than `in_triage` waits
+in Step 8. The licence inventory moves from Step 4 to Step 3 (F-3.4 replaces F-4.1), and Step 6
+gains F-6.3, a comparison of npm's own install controls with a custom check. Steps 2 and later
 change what the gate fails on, add lockfile formats or add network sources; most of their items
 wait for an owner decision.
 
@@ -162,7 +170,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 
 ### F-1.4 `not_affected` VEX statements for findings shown unreachable
 
-- Status: planned
+- Status: dropped
 - Owner: Needs owner
 - Why: Tools that read VEX act on a `not_affected` statement, so this item waits for a recorded
   owner decision; until then F-1.2 keeps every statement `in_triage` (`docs/usage.md:167-170`).
@@ -172,6 +180,36 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Out of scope: Everything until the owner decision.
 - Touches: Decided with the acceptance.
 - Size: L
+
+### F-1.5 Malicious-advisory safeguards: withdrawn records and a stated data status
+
+- Status: planned
+- Why: `src/malicious.js:65-66` checks a record's `id` and `modified` fields but nothing reads
+  its `withdrawn` field, so a record its publisher has withdrawn still matches. When nothing
+  matches, the output does not say how much advisory data was checked or how old it is
+  (`docs/usage.md:85-87`), so "checked, no match" and "little or stale data" look the same.
+- Acceptance:
+  - A record whose OSV `withdrawn` field is a timestamp is never a match, shown with a fixture
+    record for a package the fixture lockfile installs; the scan warns with the number of
+    withdrawn records it skipped. A `withdrawn` value that is not a timestamp string exits 2.
+  - With `--malicious-advisories`, the `--json` result has a `maliciousData` object giving the
+    number of files read, of npm `MAL-` records used and of withdrawn records skipped, and the
+    newest `modified` timestamp among the records used. The console and Markdown output state the
+    same in the "Malicious packages" section, whether or not anything matched.
+  - Without `--malicious-advisories`, the `--json` result has no `maliciousData` object, shown by
+    a test, so a scan that checked nothing cannot be read as a scan that found nothing.
+  - The exit status is still decided only by `--fail-on`, and every input that exits 2 today
+    (`docs/usage.md:89-91`) still exits 2, shown by tests.
+  - `npm test` passes offline, the option makes no network request, and `package.json` still has
+    no `dependencies` field.
+  - `docs/usage.md` documents the `withdrawn` rule and the `maliciousData` fields, says the user
+    keeps the folder up to date, and says a match list covers only packages that have an advisory.
+- Out of scope: downloading or updating advisories; an age limit that fails or stops the scan;
+  failing the gate on a match; `plan` and `fix`; ecosystems other than npm.
+- Touches: `src/malicious.js`, `src/report.js`, `bin/sca-triage.js`, `test/malicious.test.js`,
+  `test/fixtures/malicious/`, `test/cli.test.js`, `docs/usage.md`, `README.md`,
+  `ARCHITECTURE.md`, `CHANGELOG.md`
+- Size: M
 
 ## Step 2: A gate teams can keep switched on
 
@@ -183,6 +221,7 @@ Goal: A team can accept a risk for a limited time, see findings in standard tool
 | F-2.2 | SARIF output from `scan` | S | planned | | `scan <dir> --sarif <file>` writes a SARIF 2.1.0 JSON document with one result per finding and advisory; exit status and other outputs are unchanged, shown by a test; `npm test` passes offline. |
 | F-2.3 | Malicious-package matches fail the gate | S | planned | Needs owner | With the F-1.3 fixtures, `scan` exits 1 when a lockfile entry matches; the README exit-code table and `docs/usage.md` state the rule. |
 | F-2.4 | Document how to verify a release's provenance | S | planned | Needs owner | `README.md` and `CONTRIBUTING.md` give the command a user runs to verify the provenance of an installed version, and name the first version it applies to. |
+| F-2.5 | SBOM dependency relationships, integrity hashes and stated omissions | M | planned | | With a fixture lockfile whose entries carry `integrity` and `dependencies` fields, the `--sbom` document has a `dependencies` entry for every component, and every `dependsOn` value equals the `bom-ref` of a component in the same document; each copy with an `integrity` value has a `hashes` entry derived from it, and a copy with none has no `hashes` entry, never a computed or guessed one; `docs/usage.md` lists the fields the SBOM still omits; exit status is unchanged and `npm test` passes offline. |
 
 ## Step 3: Pull-request gate
 
@@ -193,6 +232,7 @@ Goal: A pull request fails only on what it adds, while the default branch is sti
 | F-3.1 | Diff mode: compare a scan with a baseline scan | M | planned | Needs owner | With two fixture `--json` results, `scan --baseline <file>` exits 1 only when a finding at or above `--fail-on` is absent from the baseline, and lists pre-existing findings as such; a missing or malformed baseline exits 2, never 0. |
 | F-3.2 | Documented workflow: diff gate on pull requests, full scan on the default branch and on a schedule | S | planned | | `docs/usage.md` has a workflow example with both jobs, and a test checks that every option the example uses appears in `--help`. |
 | F-3.3 | Action inputs for the new outputs and the diff gate, named to match sast-triage's Action | M | planned | Needs owner | `action.yml` declares the inputs; with none set, the Action runs the same command as today (`action.yml:27`), shown by the CI job that runs the Action on a clean and a vulnerable project. |
+| F-3.4 | Licence inventory in `--json` and the SBOM (replaces F-4.1) | M | planned | | With a fixture lockfile whose entries carry a `license` field, each inventory entry and SBOM component reports it; an entry with none reports `unknown`, never a guessed value; exit status is unchanged. |
 
 ## Step 4: Licence rules
 
@@ -200,7 +240,7 @@ Goal: A team sees every dependency's licence and can fail the build on one it do
 
 | ID | Item | Size | Status | Owner | Acceptance |
 |---|---|---|---|---|---|
-| F-4.1 | Licence inventory in `--json` and the SBOM | M | planned | | With a fixture lockfile whose entries carry a `license` field, each inventory entry and SBOM component reports it; an entry with none reports `unknown`, never a guessed value; exit status is unchanged. |
+| F-4.1 | Licence inventory in `--json` and the SBOM | M | dropped | | With a fixture lockfile whose entries carry a `license` field, each inventory entry and SBOM component reports it; an entry with none reports `unknown`, never a guessed value; exit status is unchanged. |
 | F-4.2 | SPDX allow and deny rules | M | planned | Needs owner | With a fixture policy, `scan` exits 1 for a denied or unlisted licence and 0 when all are allowed; an expression the tool cannot parse counts as not allowed, with a warning; a malformed policy exits 2. |
 
 ## Step 5: More JavaScript lockfiles
@@ -222,6 +262,7 @@ Goal: Malicious-package data stays current without manual files, and a known-mal
 |---|---|---|---|---|---|
 | F-6.1 | Fetch malicious-package advisories from a network source | M | planned | Needs owner | With a local test server standing in for the source, `scan` flags the F-1.3 fixture matches; a failed or malformed response exits 2, never "no matches"; `ARCHITECTURE.md` lists the new network call. |
 | F-6.2 | Install-time check that refuses a known-malicious package | L | planned | Needs owner | With fixtures, the check exits non-zero before any package code or install script runs when a requested package matches, and exits 2 when the advisory data cannot be read. |
+| F-6.3 | Compare npm's own install controls with a custom install-time check | M | planned | Needs owner | Written when the owner decision is recorded. |
 
 ## Step 7: Python projects
 
@@ -231,3 +272,12 @@ Goal: Projects locked with pip or uv get an inventory and a ranked scan.
 |---|---|---|---|---|---|
 | F-7.1 | Inventory from a pinned `requirements.txt` and from `uv.lock` | L | planned | Needs owner | With fixture files, `scan --json` lists every pinned package and version; an unpinned requirement or malformed lockfile exits 2; no project code or build step runs. |
 | F-7.2 | Advisory lookup for Python packages | L | planned | Needs owner | With a local test server standing in for the advisory source, the fixture's known-vulnerable version is reported and a fixed version is not; a failed or malformed response exits 2. |
+
+## Step 8: Stronger VEX statements
+
+Goal: A VEX statement stronger than `in_triage` is written only on evidence that the documentation defines.
+
+| ID | Item | Size | Status | Owner | Acceptance |
+|---|---|---|---|---|---|
+| F-8.1 | Evidence requirements for a `not_affected` VEX statement | S | planned | Needs owner | Written when the owner decision is recorded. |
+| F-8.2 | `not_affected` VEX statements for findings shown unreachable (replaces F-1.4) | L | planned | Needs owner | Written when the owner decision is recorded; until then no `not_affected` statement is produced. |
