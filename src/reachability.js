@@ -8,7 +8,7 @@
 // a false "not imported" hides a reachable vulnerability below the CI gate.
 
 import { readdirSync, readFileSync, lstatSync, statSync, realpathSync, openSync, readSync, closeSync } from 'node:fs';
-import { join, relative, resolve, sep, posix } from 'node:path';
+import { dirname, join, relative, resolve, sep, posix } from 'node:path';
 
 const SOURCE_EXT = /\.(?:(?:c|m)?(?:j|t)sx?|vue|svelte|astro)$/;
 export const MAX_FILE_BYTES = 2_000_000;
@@ -92,7 +92,7 @@ function walk(dir, ctx, out) {
       continue;
     }
     if (st.isDirectory()) walk(full, ctx, out);
-    else if (st.isFile() && (SOURCE_EXT.test(entry) || (!entry.includes('.') && hasNodeShebang(full)))) {
+    else if (st.isFile() && (SOURCE_EXT.test(entry) || !entry.includes('.'))) {
       // Each file once, by its real path: that is where Node resolves its imports from, and
       // it decides runtime vs test code (a test folder that links to src/ doesn't make src/ tests).
       let real;
@@ -102,6 +102,12 @@ function walk(dir, ctx, out) {
         continue;
       }
       if (ctx.seen.has(real)) continue;
+      // An extensionless file without a Node shebang is read only if something loads it (see
+      // findImports): Node runs it as JavaScript when code requires it by path.
+      if (!SOURCE_EXT.test(entry) && !hasNodeShebang(full)) {
+        ctx.extensionless.add(real);
+        continue;
+      }
       ctx.seen.add(real);
       if (st.size < MAX_FILE_BYTES) out.push(real);
       else ctx.skipped.push(real);
@@ -124,41 +130,18 @@ function isTestPath(rel, workspaceRoots) {
   return false;
 }
 
-// Fallback patterns for text the tokenizer below can't read reliably. They over-match on
-// purpose (code in a comment counts): when unsure, a package counts as loaded. The gaps
-// they allow are bounded, so a hostile file can't make them backtrack quadratically. They
-// don't know template literals, createRequire aliases or escapes; see looseHits for those.
-const Q = `(['"])`; // opening quote, closed with \\1
-const SPEC = `([^'"\`\\s]{1,500})`; // a package specifier, maybe with a subpath
-const COMMENTS = `\\s*(?:(?:\\/\\*(?:[^*]|\\*(?!\\/)){0,400}\\*\\/|\\/\\/[^\\n]{0,400}\\n)\\s*){0,8}`;
-// require('x'), require.resolve('x'), import('x')
-const CALL_PATTERNS = [
-  new RegExp(`\\brequire(?:\\s*\\.\\s*resolve)?\\s*\\(${COMMENTS}${Q}${SPEC}\\1`, 'g'),
-  new RegExp(`\\bimport\\s*\\(${COMMENTS}${Q}${SPEC}\\1`, 'g'),
-];
-// ... plus import 'x' and the source of import/export ... from 'x'
-const FALLBACK_PATTERNS = [
-  ...CALL_PATTERNS,
-  new RegExp(`\\bimport${COMMENTS}${Q}${SPEC}\\1`, 'g'),
-  new RegExp(`\\bfrom${COMMENTS}${Q}${SPEC}\\1`, 'g'),
-];
-
-function patternHits(text, offset, patterns) {
-  const hits = [];
-  for (const re of patterns) for (const m of text.matchAll(re)) hits.push({ spec: m[2], index: offset + m.index });
-  return hits;
-}
-
 // Words and punctuation after which "/" starts a regular expression rather than a division.
-// Not after ")", "]", "}" or "<": that is division, or a JSX closing tag.
+// Not after ")", "]", "}" or "<": that is division, or a JSX closing tag. Nor after one of these
+// words used as a property name (foo.return, foo?.in, this.#of): that is division too.
 const REGEX_AFTER_WORD = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
 const REGEX_AFTER_PUNCT = new Set(['(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';', '+', '-', '*', '%', '~', '^', '>']);
 
-function regexCanStart(prev, next) {
+function regexCanStart(prev, beforePrev, next) {
   if (next === '>') return false; // "/>" closes a JSX tag
   if (!prev) return true;
   if (prev.literal || prev.regex) return false;
-  return /^[\w$]/.test(prev.value) ? REGEX_AFTER_WORD.has(prev.value) : REGEX_AFTER_PUNCT.has(prev.value);
+  if (!/^[\w$]/.test(prev.value)) return REGEX_AFTER_PUNCT.has(prev.value);
+  return REGEX_AFTER_WORD.has(prev.value) && beforePrev?.value !== '.' && beforePrev?.value !== '#';
 }
 
 // The offset just past the regular expression that starts at text[i], or -1 if it doesn't
@@ -183,67 +166,48 @@ function regexEnd(text, i) {
 }
 
 // A word character. The tokenizer splits code into words and single other characters, and
-// looseHits must split it the same way: a createRequire alias is known by the last such token
+// rawHits must split it the same way: a createRequire alias is known by the last such token
 // of its name, so `chargé` is known as "é" and `loaders[0]` as "]".
 const WORD = /[\w$]/;
+// After a backslash in a string: \xHH, \uHHHH, \u{H...} or a legacy octal escape (\0 to \377).
+const ESCAPE = /^(?:x([\da-f]{2})|u([\da-f]{4})|u\{([\da-f]{1,6})\}|([0-3][0-7]{0,2}|[4-7][0-7]?))/i;
+
+// The escape after the backslash at text[i - 1], as { point, length }, or null if it is none of ESCAPE.
+function escapeAt(text, i) {
+  const code = ESCAPE.exec(text.slice(i, i + 9));
+  const point = !code ? -1 : code[4] ? parseInt(code[4], 8) : parseInt(code[1] ?? code[2] ?? code[3], 16);
+  return point !== -1 && point <= 0x10ffff ? { point, length: code[0].length } : null;
+}
 
 // A single lexical pass avoids both declaration-length limits and regex backtracking.
-// This is an import inventory, not a JavaScript parser. Whatever it can't read reliably is
-// returned in `unsure` as { start, end } ranges for the fallback patterns:
-//   - a line with a quote that has no partner on it, or a "/" that looks like the start of a
-//     regular expression but never ends (an apostrophe in JSX text, unusual syntax);
-//   - everything after a comment or template literal that is never closed;
-//   - everything after a comment that might be JSX text (see mayBeJsxText).
-// `loose` is the offset of the first comment that is never closed or might be JSX text, or -1.
-// From there on the patterns are not enough, and looseHits searches too. `i` and `max` let
-// looseHits read a single string: start at offset i, stop after max tokens.
+// This is an import inventory, not a JavaScript parser, and it says where imports are. It can
+// misread a file (a division read as a regular expression, "/*" in JSX text read as a comment,
+// an apostrophe in JSX text read as a quote), so rawHits reads every file again for what it
+// misses. A line with a quote that has no partner on it, or a "/" that looks like the start of
+// a regular expression but never ends, is given up on: its quotes and slashes stay punctuation.
+// Strings are decoded as Node decodes them (\xHH, \uHHHH, \u{H...}, legacy octal, line
+// continuations). `i` and `max` let rawHits read a single string: start at offset i, stop
+// after max tokens.
 function tokens(text, i = 0, max = Infinity) {
   const out = [];
-  const unsure = [];
   let line = 1, braceDepth = 0;
-  let oddLine = 0; // a line already handed to the fallback: its quotes and slashes stay punctuation
+  let oddLine = 0; // a line given up on: its quotes and slashes stay punctuation
   const templates = [];
-  const lineEnd = (i) => {
-    const n = text.indexOf('\n', i);
-    return n === -1 ? text.length : n;
-  };
-  const giveUpOnLine = (i) => {
-    oddLine = line;
-    unsure.push({ start: text.lastIndexOf('\n', i - 1) + 1, end: lineEnd(i) });
-  };
-  // "/*" and "//" in JSX text (<code>src/*.js</code>, <p>http://x</p>) are text. JSX text
-  // contains none of { } < >, so it can only start after a ">" or "}", and it can only hide
-  // code if the "comment" runs past its end, a "<" or "{". Such a comment is read as one, and
-  // the rest of the file also goes to the fallback, since the tokenizer may resume inside a
-  // string or template literal. The last { } < > is tracked in one forward pass.
-  let mark = '', markPos = 0, loose = -1;
-  const mayBeJsxText = (start, end) => {
-    if (loose !== -1) return;
-    for (; markPos < start; markPos++) if ('{}<>'.includes(text[markPos])) mark = text[markPos];
-    if ((mark !== '>' && mark !== '}') || !/[<{]/.test(text.slice(start, end))) return;
-    loose = start;
-    unsure.push({ start, end: text.length });
-  };
   for (; i < text.length && out.length < max;) {
     const c = text[i];
     if (/\s/.test(c)) { if (c === '\n') line++; i++; continue; }
-    if (text.startsWith('//', i)) { const end = lineEnd(i); mayBeJsxText(i, end); i = end; continue; }
+    if (text.startsWith('//', i)) { const end = text.indexOf('\n', i); i = end === -1 ? text.length : end; continue; }
     if (text.startsWith('/*', i)) {
       const close = text.indexOf('*/', i + 2);
-      if (close === -1) {
-        if (loose === -1) loose = i;
-        unsure.push({ start: i, end: text.length });
-        break;
-      }
-      mayBeJsxText(i, close);
+      if (close === -1) break;
       for (let k = i; k < close; k++) if (text[k] === '\n') line++;
       i = close + 2;
       continue;
     }
-    if (c === '/' && oddLine !== line && regexCanStart(out.at(-1), text[i + 1])) {
+    if (c === '/' && oddLine !== line && regexCanStart(out.at(-1), out.at(-2), text[i + 1])) {
       const close = regexEnd(text, i);
       if (close !== -1) { out.push({ value: '/regex/', regex: true, line }); i = close; continue; }
-      giveUpOnLine(i);
+      oddLine = line;
     }
     const startLine = line;
     const continuation = c === '}' && templates.at(-1) === braceDepth;
@@ -262,22 +226,20 @@ function tokens(text, i = 0, max = Infinity) {
         if (text[i] === '\\' && i + 1 < text.length) {
           i++;
           const escape = text[i];
-          const width = escape === 'u' ? 4 : escape === 'x' ? 2 : 0;
-          const hex = width ? text.slice(i + 1, i + 1 + width) : '';
-          if (width && hex.length === width && /^[\da-f]+$/i.test(hex)) {
-            value += String.fromCharCode(parseInt(hex, 16)); i += width + 1; continue;
-          }
-          if (escape === '\n') { line++; i++; continue; }
+          const code = escapeAt(text, i);
+          if (code) { value += String.fromCodePoint(code.point); i += code.length; continue; }
+          if (escape === '\r' && text[i + 1] === '\n') i++; // a line continuation, as below
+          if ('\n\r\u2028\u2029'.includes(escape)) { if (text[i] === '\n') line++; i++; continue; }
           value += ({ n: '\n', r: '\r', t: '\t' })[escape] ?? escape;
           i++; continue;
         }
         value += text[i++];
       }
       if (!closed) {
-        if (quote === '`') { unsure.push({ start, end: text.length }); break; }
+        if (quote === '`') break;
         // No partner on this line: not a string. Keep the quote as punctuation and read on.
         line = startLine;
-        giveUpOnLine(start);
+        oddLine = line;
         out.push({ value: c, line });
         i = start + 1;
         continue;
@@ -300,26 +262,28 @@ function tokens(text, i = 0, max = Infinity) {
       out.push({ value: c, line }); i++;
     }
   }
-  return { tokens: out, unsure, loose };
+  return out;
 }
 
-// gap[i - start] is the offset after the whitespace and comments that begin at offset i.
+// gap[i] is the offset after the whitespace and comments that begin at offset i: "/* */", and up
+// to the next line terminator (LF, CR, U+2028 or U+2029) "//", "<!--" and "-->" (CommonJS reads
+// the last two as comments; counting them everywhere can only add loads).
 // Filled in one backward pass, so skipping stays linear however the comments are arranged.
-function gapEnds(text, start) {
+function gapEnds(text) {
   const n = text.length;
-  const gap = new Int32Array(n - start + 1);
-  gap[n - start] = n;
-  let newline = n; // the next "\n" at or after i
+  const gap = new Int32Array(n + 1);
+  gap[n] = n;
+  let newline = n; // the next line terminator at or after i
   let close1 = -1, close2 = -1; // the next "*/" at or after i + 1, and at or after i + 2
   const SLASH = 47, STAR = 42;
-  for (let i = n - 1, next = -1; i >= start; i--) {
+  for (let i = n - 1, next = -1; i >= 0; i--) {
     const c = text.charCodeAt(i); // character codes: this loop visits every character
-    if (c === 10) newline = i;
+    if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) newline = i;
     // Whitespace as /\s/ sees it: tab to carriage return, space, and the ones beyond ASCII.
-    if (c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(text[i]))) gap[i - start] = gap[i + 1 - start];
-    else if (c === SLASH && next === SLASH) gap[i - start] = gap[newline - start];
-    else if (c === SLASH && next === STAR) gap[i - start] = close2 === -1 ? n : gap[close2 + 2 - start];
-    else gap[i - start] = i;
+    if (c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(text[i]))) gap[i] = gap[i + 1];
+    else if ((c === SLASH && next === SLASH) || text.startsWith('<!--', i) || text.startsWith('-->', i)) gap[i] = gap[newline];
+    else if (c === SLASH && next === STAR) gap[i] = close2 === -1 ? n : gap[close2 + 2];
+    else gap[i] = i;
     close2 = close1;
     if (c === STAR && next === SLASH) close1 = i;
     next = c;
@@ -327,19 +291,34 @@ function gapEnds(text, start) {
   return gap;
 }
 
-// The search for text after a comment that may not be one ("/*" or "//" in JSX text). There the
-// tokenizer can't say what is a comment or a string, so nothing here depends on it: `require`, a
-// createRequire alias, `import` or `from` counts wherever a string follows it (after "(" for a
-// call), also inside a real comment or string. Text is split into the tokenizer's tokens (see
-// WORD), and the gaps between them and the string itself are read as the tokenizer reads them
-// (comments of any length, template literals, escapes), so an import in real code is found
-// whatever comes before it. Aliases are tracked as specifiers() tracks them: the token before
-// "=" when the right side is createRequire( or <token>.createRequire(. Those found in this text
-// are added to `aliases`, for calls the tokenizer reads elsewhere in the file.
-// Returns { spec, index } hits.
-function looseHits(text, start, aliases) {
-  const gap = gapEnds(text, start);
-  const after = (i) => gap[i - start];
+// The word at text[p] and where it ends, as [end, word]. Like the tokenizer's words (see WORD), but
+// an escape that Node reads as a word character in a name (\u0072equire is require) is decoded.
+function wordAt(text, p) {
+  let end = p, word = '';
+  for (;;) {
+    const from = end;
+    while (end < text.length && WORD.test(text[end])) end++;
+    word += text.slice(from, end);
+    const code = text[end] === '\\' ? escapeAt(text, end + 1) : null;
+    if (!code || code.point > 127 || !WORD.test(String.fromCharCode(code.point))) return [end, word];
+    word += String.fromCharCode(code.point);
+    end += 1 + code.length;
+  }
+}
+
+// The safety net behind the tokenizer: every file is read again as raw text, without deciding
+// what is code, a string, a regular expression or a comment, so no misreading by the tokenizer
+// can hide a load. `require`, a createRequire alias, `import` or `from` counts wherever a string
+// follows it (after "(" for a call, and `require.resolve(` too), also inside a comment, string
+// or regular expression: a false "loaded" costs a reviewer a look, a missed one hides a package
+// below the gate. Text is split into the tokenizer's tokens (see wordAt), the gaps between them
+// skip whitespace and every kind of comment (see gapEnds), and the string is read as the
+// tokenizer reads one (template literals, escapes). Aliases are tracked as specifiers() tracks
+// them: the token before "=" when the right side is createRequire( or <token>.createRequire(.
+// Those found here are added to `aliases`. Returns { spec, index } hits.
+function rawHits(text, aliases) {
+  const gap = gapEnds(text);
+  const after = (i) => gap[i];
   const isQuote = (c) => c === "'" || c === '"' || c === '`';
   const hits = [];
   const calls = []; // { token, index, at }: a token, then "(" and a quote at offset `at`
@@ -352,35 +331,38 @@ function looseHits(text, start, aliases) {
     if (list) for (const name of names) list.push(name);
     else map.set(at, names);
   };
+  // Several tokens can share the string at one offset (each one's gap runs through a comment to
+  // it), so each string is read once and counts once, for the first: the search stays linear.
+  const read = new Set();
   const string = (index, at) => {
-    const t = tokens(text, at, 1).tokens[0];
-    if (!t?.literal) return;
-    const spec = t.template && !t.complete ? packageFromTemplate(t.value, false) : t.value;
+    if (read.has(at)) return;
+    read.add(at);
+    const t = tokens(text, at, 1)[0];
+    const spec = !t?.literal ? null : t.template && !t.complete ? packageFromTemplate(t.value, false) : t.value;
     if (spec) hits.push({ spec, index });
   };
-  let p = start, end = start; // the token being read is text.slice(p, end)
-  const is = (word) => end - p === word.length && text.startsWith(word, p);
-  for (; p < text.length; p = end) {
+  for (let p = 0, end = 0, word = ''; p < text.length; p = end) {
     end = p + 1;
-    if (gap[p - start] !== p && text[p] !== '/') continue; // whitespace
-    if (WORD.test(text[p])) while (end < text.length && WORD.test(text[end])) end++;
+    if (gap[p] !== p && text[p] !== '/') continue; // whitespace
+    [end, word] = wordAt(text, p);
+    if (end === p) { end = p + 1; word = text[p]; }
     let j = after(end);
     if (direct.size || member.size) {
       for (const map of [direct, member]) {
         const names = map.get(p);
         if (!names) continue;
         map.delete(p);
-        if (is('createRequire') && text[j] === '(') for (const name of names) aliases.add(name);
+        if (word === 'createRequire' && text[j] === '(') for (const name of names) aliases.add(name);
         else if (map === direct && text[j] === '.') expect(member, after(j + 1), names);
       }
     }
-    if (text[j] === '=') expect(direct, after(j + 1), [text.slice(p, end)]);
-    if ((is('import') || is('from')) && isQuote(text[j])) string(p, j);
+    if (text[j] === '=') expect(direct, after(j + 1), [word]);
+    if ((word === 'import' || word === 'from') && isQuote(text[j])) string(p, j);
     if (text[j] === '.') {
-      const k = after(j + 1);
-      if (text.startsWith('resolve', k) && !WORD.test(text[k + 7] ?? '')) j = after(k + 7);
+      const [k, name] = wordAt(text, after(j + 1));
+      if (name === 'resolve') j = after(k);
     }
-    if (text[j] === '(' && isQuote(text[after(j + 1)])) calls.push({ token: text.slice(p, end), index: p, at: after(j + 1) });
+    if (text[j] === '(' && isQuote(text[after(j + 1)])) calls.push({ token: word, index: p, at: after(j + 1) });
   }
   for (const call of calls) if (call.token === 'import' || aliases.has(call.token)) string(call.index, call.at);
   return hits;
@@ -412,32 +394,26 @@ function scriptRanges(text, file) {
   return ranges;
 }
 
-// `text` with everything inside (or, with keep = false, outside) the ranges turned into
-// spaces. Line breaks stay, so offsets and line numbers still match the file.
-function blank(text, ranges, keep) {
+// `text` with everything outside the ranges turned into spaces. Line breaks stay, so offsets
+// and line numbers still match the file.
+function blank(text, ranges) {
   const spaces = (from, to) => text.slice(from, to).replace(/[^\n]/g, ' ');
   let out = '', pos = 0;
   for (const [start, end] of ranges) {
-    out += keep ? spaces(pos, start) + text.slice(start, end) : text.slice(pos, start) + spaces(start, end);
+    out += spaces(pos, start) + text.slice(start, end);
     pos = end;
   }
-  return out + (keep ? spaces(pos, text.length) : text.slice(pos));
+  return out + spaces(pos, text.length);
 }
 
-// Yields { name, line } for each package the text imports, and { name, line, named: true } for
+// Yields { name, spec, line } for each specifier the text imports (name is null for a path such
+// as './payload'; spec is null for a template literal with ${...}), and { name, line, named: true } for
 // each string that is exactly one of `names` (a framework can load a package by name, as
 // Express does with app.set('view engine', 'ejs')).
 function* specifiers(text, file = '', names = new Set()) {
-  let code = text;
-  const hits = []; // fallback matches: { spec, index }
-  if (SFC_EXT.test(file)) {
-    const ranges = scriptRanges(text, file);
-    code = blank(text, ranges, true);
-    // Outside the scripts, only calls count (a Vue template can call require()).
-    hits.push(...patternHits(blank(text, ranges, false), 0, CALL_PATTERNS));
-  }
-  const { tokens: ts, unsure, loose } = tokens(code);
-  for (const r of unsure) hits.push(...patternHits(code.slice(r.start, r.end), r.start, FALLBACK_PATTERNS));
+  // In .vue, .svelte and .astro files the tokenizer reads only the scripts; rawHits reads it all
+  // (a Vue template can call require()).
+  const ts = tokens(SFC_EXT.test(file) ? blank(text, scriptRanges(text, file)) : text);
   const aliases = new Set(['require']);
   for (let i = 0; i < ts.length; i++) {
     if (ts[i + 1]?.value !== '=') continue;
@@ -445,8 +421,13 @@ function* specifiers(text, file = '', names = new Set()) {
     if (ts[j + 1]?.value === '.') j += 2;
     if (ts[j]?.value === 'createRequire' && ts[j + 1]?.value === '(') aliases.add(ts[i].value);
   }
-  if (loose !== -1) for (const hit of looseHits(code, loose, aliases)) hits.push(hit);
+  const loads = new Set(); // what the tokenizer found, by package name or, for a path, by specifier
   const nameOf = (t) => t.template ? packageFromTemplate(t.value, t.complete) : packageNameFromSpecifier(t.value);
+  const ref = (t, line) => {
+    const r = { name: nameOf(t), spec: t.template && !t.complete ? null : t.value, line };
+    loads.add(r.name ?? r.spec);
+    return r;
+  };
   const used = new Set(); // string tokens read as import specifiers
   for (let i = 0; i < ts.length; i++) {
     const t = ts[i];
@@ -459,7 +440,7 @@ function* specifiers(text, file = '', names = new Set()) {
       if (ts[j]?.value === '.' && ts[j + 1]?.value === 'resolve') j += 2;
       if (ts[j]?.value === '(' && ts[j + 1]?.literal) {
         used.add(j + 1);
-        yield { name: nameOf(ts[j + 1]), line: t.line };
+        yield ref(ts[j + 1], t.line);
         continue;
       }
     }
@@ -468,7 +449,7 @@ function* specifiers(text, file = '', names = new Set()) {
     let j = i + 1;
     if (t.value === 'import' && ts[j]?.literal) {
       used.add(j);
-      yield { name: nameOf(ts[j]), line: t.line };
+      yield ref(ts[j], t.line);
       i = j; continue;
     }
     for (; j < ts.length; j++) {
@@ -476,7 +457,7 @@ function* specifiers(text, file = '', names = new Set()) {
       if (v === ';' || v === 'import' || v === 'export' || v === '(' || ts[j].literal) break;
       if (v === 'from' && ts[j + 1]?.literal) {
         used.add(j + 1);
-        yield { name: nameOf(ts[j + 1]), line: t.line };
+        yield ref(ts[j + 1], t.line);
         j += 2; break;
       }
     }
@@ -485,13 +466,29 @@ function* specifiers(text, file = '', names = new Set()) {
     // Each token is still visited a bounded number of times, even for malformed declarations.
     i = Math.max(i, ts[j]?.value === '(' ? j - 2 : j - 1);
   }
-  // Fallback matches, with their line numbers counted in one pass over the text.
-  hits.sort((a, b) => a.index - b.index);
+  // What only rawHits found, with line numbers counted in one pass over the text.
   let line = 1, pos = 0;
-  for (const hit of hits) {
+  for (const hit of rawHits(text, aliases).sort((a, b) => a.index - b.index)) {
     for (; pos < hit.index; pos++) if (text.charCodeAt(pos) === 10) line++;
-    yield { name: packageNameFromSpecifier(hit.spec), line };
+    const name = packageNameFromSpecifier(hit.spec);
+    if (!loads.has(name ?? hit.spec)) yield { name, spec: hit.spec, line };
   }
+}
+
+// The files that package.json in `dir` names as main and, with `bin`, as bin entries. Read only in a
+// folder walk() visited, and only a package.json that is a file inside the project.
+function packageEntries(dir, bin, ctx) {
+  let pkg;
+  try {
+    const file = realpathSync(join(dir, 'package.json'));
+    const st = statSync(file);
+    if (!ctx.seen.has(realpathSync(dir)) || !file.startsWith(ctx.realRoot + sep) || !st.isFile() || st.size >= MAX_FILE_BYTES) return [];
+    pkg = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return [];
+  }
+  const bins = !bin ? [] : typeof pkg?.bin === 'string' ? [pkg.bin] : Object.values(pkg?.bin ?? {});
+  return [pkg?.main, ...bins].filter((p) => typeof p === 'string').map((p) => resolve(dir, p));
 }
 
 // Returns Map(packageName -> { runtime: [file:line], test: [file:line], config: [file:line] }).
@@ -509,16 +506,49 @@ export function findImports(projectDirArg, { workspaces = [], names = new Set() 
     roots: new Set(workspaceRoots.map((w) => (w ? join(projectDir, ...w.split('/')) : projectDir))),
     seen: new Set([realpathSync(projectDir)]),
     skipped: [],
+    extensionless: new Set(), // real paths of extensionless files walk() leaves to be loaded
   };
   const files = walk(projectDir, ctx, []);
-  // Files too large to read: their imports are not counted, so the caller warns about them.
-  found.skipped = ctx.skipped.map((file) => relative(ctx.realRoot, file).split(sep).join('/'));
-  for (const file of files) {
+  // Node runs a file as JavaScript when code loads it by path, whatever its extension and wherever it
+  // is in the project, even in a folder walk() skips as build output (dist/entry.cjs, entry.txt). The
+  // path is tried as Node's require() tries it: as is, with ".js", then as a folder's index.js. Only a
+  // regular file inside the project, outside node_modules and .git, is read. The project's or a
+  // workspace's package.json main or bin (`fromCode` false) is read only if walk() left it unread for
+  // having no extension.
+  const load = (path, fromCode = true) => {
+    for (const candidate of [path, `${path}.js`, join(path, 'index.js')]) {
+      let real, st;
+      try {
+        real = realpathSync(candidate);
+        st = statSync(real);
+      } catch {
+        continue;
+      }
+      if (!st.isFile()) continue;
+      const inside = real.startsWith(ctx.realRoot + sep) && !relative(ctx.realRoot, real).split(sep).some((s) => SKIP_ANYWHERE.has(s));
+      if (!inside || ctx.seen.has(real) || (!fromCode && !ctx.extensionless.has(real))) return;
+      ctx.seen.add(real);
+      if (st.size < MAX_FILE_BYTES) files.push(real);
+      else ctx.skipped.push(real);
+      return;
+    }
+  };
+  for (const root of ctx.roots) for (const entry of packageEntries(root, true, ctx)) load(entry, false);
+  for (let f = 0; f < files.length; f++) {
+    const file = files[f];
     const rel = relative(ctx.realRoot, file).split(sep).join('/');
     const kind = isTestPath(rel, workspaceRoots) ? 'test' : CONFIG_FILE.test(rel) ? 'config' : 'runtime';
     const text = readFileSync(file, 'utf8');
-    for (const { name, line, named } of specifiers(text, rel, names)) {
-      if (!name) continue;
+    for (const { name, line, named, spec } of specifiers(text, rel, names)) {
+      if (!name) {
+        // A path, or a folder whose package.json names the main file. Files added are read in turn.
+        if (spec?.startsWith('.') || spec?.startsWith('/')) {
+          const target = resolve(dirname(file), spec);
+          load(target);
+          for (const main of packageEntries(target, false, ctx)) load(main);
+        }
+        continue;
+      }
       if (!found.has(name)) found.set(name, { runtime: [], test: [], config: [] });
       const where = found.get(name)[kind];
       const loc = `${rel}:${line}`;
@@ -531,6 +561,8 @@ export function findImports(projectDirArg, { workspaces = [], names = new Set() 
       }
     }
   }
+  // Files too large to read: their imports are not counted, so the caller warns about them.
+  found.skipped = ctx.skipped.map((file) => relative(ctx.realRoot, file).split(sep).join('/'));
   return found;
 }
 

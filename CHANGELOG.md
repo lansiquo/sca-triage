@@ -83,6 +83,41 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not fail the test. A slowdown below both the growth limit and the ceiling still passes.
   [W-sca-triage-20]
 
+### Security
+- Lockfiles: an installed entry with no usable version was skipped, with a warning that called it
+  a git, file or URL dependency, whenever its `resolved` value wasn't a registry tarball URL, even
+  when npm installs it from the registry. Such an entry now stops the scan with exit code 2. Git,
+  `file:` and URL dependencies with no version are still skipped with a warning
+  (GHSA-3hpw-xmwr-v8qh)
+- Lockfiles: in a project with an `npm-shrinkwrap.json`, which npm installs from instead of
+  `package-lock.json`, `scan`, `plan` and `fix` still read only `package-lock.json`, so the gate
+  could pass on a tree npm never installs. Such a project now stops with exit code 2
+  (GHSA-3hpw-xmwr-v8qh)
+- Workspaces: a crafted workspace pattern could make `scan`, `plan` and `fix` run for hours,
+  because patterns were matched with a regular expression that backtracks. They are now matched
+  without backtracking and match the same folders as before, except that `**` now also matches a
+  folder name with a line break, as npm does. A workspace pattern, or a lockfile folder matched
+  against one, longer than 8192 characters now stops with exit code 2 (GHSA-3hpw-xmwr-v8qh)
+- Registry: errors no longer print credentials or tokens from `SCA_TRIAGE_REGISTRY`. They show
+  only its scheme, host and port, with anything after the host as `***`, and an address that is
+  not a valid URL is no longer echoed. Exit codes are unchanged (GHSA-3hpw-xmwr-v8qh)
+- Reachability: a vulnerable package could rank below the default gate when its `require()` or
+  `import()` followed code the scanner misread, such as a division after a word like `return` used
+  as a property name. Every source file that is read is now also read as plain text, and a
+  `require()`, `import()` or `import ... from` of a package name written as a string counts as
+  loaded even when it sits in a comment or a string, so a reviewer may see a package marked loaded
+  that is not. A file over 2 MB is not read (GHSA-3hpw-xmwr-v8qh)
+- Reachability: an extensionless file without a Node shebang was never read, so a vulnerable
+  package only such a file loads could rank below the default gate. It is now read when a scanned
+  file requires it by a relative path, or when the project's `package.json` names it as `main` or
+  `bin` (GHSA-3hpw-xmwr-v8qh)
+- Reachability: a file the project's code loads by a relative path was not read when it sat in the
+  root `dist/` or `build/` folder or had an extension the scan doesn't list, so with `main.cjs`
+  running `require('./dist/entry.cjs')` or `require('./entry.txt')`, a vulnerable package only that
+  file loads ranked `not-imported`. Such a file is now read wherever it is inside the project and
+  whatever its extension; a load that leads outside the project or into `node_modules` is still
+  not read (GHSA-3hpw-xmwr-v8qh)
+
 ## [1.3.0] - 2026-11-12
 
 Compatibility: gate results and `fix` command behavior can change in 1.3.0. Major upgrades

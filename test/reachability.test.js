@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { findImports, packageNameFromSpecifier } from '../src/reachability.js';
+import { join, relative, sep } from 'node:path';
+import { findImports, packageNameFromSpecifier, MAX_FILE_BYTES } from '../src/reachability.js';
 
 const REACH = fileURLToPath(new URL('./fixtures/reach', import.meta.url));
 
@@ -38,6 +38,90 @@ test('scans .vue, .svelte, .astro and extensionless node scripts', () => {
   for (const name of ['in-vue', 'in-svelte', 'in-astro', 'from-bin']) {
     assert.ok(imports.get(name)?.runtime.length, `${name} should be found`);
   }
+});
+
+// Node runs a file as JavaScript when code requires it by path, wherever it is in the project and
+// whatever its extension (dist/entry.cjs, entry.txt), and an extensionless file when package.json
+// names it as main or bin, shebang or not. Ignored, a package that only such a file loads counted as
+// not imported. Files nothing points to, and files outside the project or in node_modules, stay unread.
+test('reads files that a scanned file loads by path, and extensionless files package.json names', (t) => {
+  const outside = tempProject(t);
+  writeFileSync(join(outside, 'secret'), "require('outside-pkg');\n");
+  writeFileSync(join(outside, 'secret.txt'), "require('outside-pkg');\n");
+  writeFileSync(join(outside, 'package.json'), JSON.stringify({ main: 'secret' }));
+  const dir = tempProject(t);
+  const files = {
+    'package.json': JSON.stringify({ main: 'app', bin: { tool: './bin/tool' }, workspaces: ['packages/ws'] }),
+    'app': "require('from-main');\n",
+    'bin/tool': "require('from-bin');\n",
+    'index.js': "require('./payload');\nimport('./lib/dir');\nrequire('./payload.js');\nrequire('../' + 'x');\n",
+    'payload': "require('vuln');\nrequire('./second');\n",
+    'payload.js': "require('from-js');\n", // the control: payload.js, read as before
+    'second': "require('chained');\n",
+    'lib/dir/package.json': JSON.stringify({ main: 'entry' }),
+    'lib/dir/entry': "require('from-dir-main');\n",
+    'src/up.js': "require('../up');\n",
+    'up': "require('from-parent');\n",
+    'packages/ws/package.json': JSON.stringify({ bin: 'cli' }),
+    'packages/ws/cli': "require('from-ws-bin');\n",
+    'test/run.js': "require('./helper');\nrequire('./helper.txt');\n",
+    'test/helper': "require('from-test');\n",
+    'Makefile': "require('unreferenced');\n",
+    'src/escape.js': `require(${JSON.stringify(join(outside, 'secret'))});\nrequire(${JSON.stringify(outside)});\nrequire('../linked');\nrequire('../node_modules/dep');\nrequire('../node_modules/dep/main');\n`,
+    'node_modules/dep/package.json': JSON.stringify({ main: 'main' }),
+    'node_modules/dep/main': "require('in-node-modules');\n",
+    // Skipped by the walk as build output or by extension, read because code loads them by path.
+    'main.cjs': "require('./dist/entry.cjs');\nrequire('./entry.txt');\nrequire('./build/lib');\nrequire('./dist/dir');\n",
+    'dist/entry.cjs': "require('case-a');\n",
+    'entry.txt': "require('case-b');\n",
+    'build/lib.js': "require('from-build-js');\n", // ./build/lib, as Node resolves it
+    'dist/dir/index.js': "require('from-dist-index');\n",
+    'dist/unloaded.js': "require('dist-unloaded');\n",
+    'test/helper.txt': "require('from-test-txt');\n",
+    // Hostile: a chain and a loop of loads, a very long path, links and paths out of the project.
+    'chain.js': `require('./a.txt');\nrequire('./${'./'.repeat(100_000)}a.txt');\nrequire('./${'x'.repeat(300_000)}');\nrequire('./linked.txt');\nrequire(${JSON.stringify(relative(dir, join(outside, 'secret.txt')).split(sep).join('/'))});\n`,
+    'a.txt': "require('./b.txt');\nrequire('chain-a');\n",
+    'b.txt': "require('./c.txt');\n",
+    'c.txt': "require('./a.txt');\nrequire('chain-c');\n",
+  };
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(join(dir, ...name.split('/').slice(0, -1)), { recursive: true });
+    writeFileSync(join(dir, ...name.split('/')), text);
+  }
+  symlinkSync(join(outside, 'secret'), join(dir, 'linked'));
+  symlinkSync(join(outside, 'secret.txt'), join(dir, 'linked.txt'));
+  const imports = findImports(dir, { workspaces: ['packages/ws'] });
+  const runtime = (name) => imports.get(name)?.runtime;
+  assert.deepEqual(runtime('vuln'), ['payload:1']);
+  assert.deepEqual(runtime('chained'), ['second:1']);
+  assert.deepEqual(runtime('from-js'), ['payload.js:1']);
+  assert.deepEqual(runtime('from-main'), ['app:1']);
+  assert.deepEqual(runtime('from-bin'), ['bin/tool:1']);
+  assert.deepEqual(runtime('from-dir-main'), ['lib/dir/entry:1']);
+  assert.deepEqual(runtime('from-parent'), ['up:1']);
+  assert.deepEqual(runtime('from-ws-bin'), ['packages/ws/cli:1']);
+  assert.deepEqual(imports.get('from-test')?.test, ['test/helper:1']);
+  assert.equal(imports.has('unreferenced'), false);
+  assert.equal(imports.has('outside-pkg'), false);
+  assert.equal(imports.has('in-node-modules'), false);
+  assert.deepEqual(runtime('case-a'), ['dist/entry.cjs:1']);
+  assert.deepEqual(runtime('case-b'), ['entry.txt:1']);
+  assert.deepEqual(runtime('from-build-js'), ['build/lib.js:1']);
+  assert.deepEqual(runtime('from-dist-index'), ['dist/dir/index.js:1']);
+  assert.deepEqual(imports.get('from-test-txt')?.test, ['test/helper.txt:1']);
+  assert.equal(imports.has('dist-unloaded'), false);
+  assert.deepEqual(runtime('chain-a'), ['a.txt:2']);
+  assert.deepEqual(runtime('chain-c'), ['c.txt:2']);
+  assert.deepEqual(imports.skipped, []);
+});
+
+// A file too large to read is reported, as for a file the walk reads.
+test('reports a file too large to read when code loads it', (t) => {
+  const dir = tempProject(t);
+  writeFileSync(join(dir, 'index.js'), "require('./big');\nrequire('./big.txt');\nrequire('./dist/big.cjs');\n");
+  mkdirSync(join(dir, 'dist'));
+  for (const name of ['big', 'big.txt', 'dist/big.cjs']) writeFileSync(join(dir, name), `require('vuln');\n${' '.repeat(MAX_FILE_BYTES)}`);
+  assert.deepEqual(findImports(dir).skipped, ['big', 'big.txt', 'dist/big.cjs']);
 });
 
 test('skips build output and test folders only at the top of the project', () => {
@@ -74,8 +158,8 @@ test('does not follow symlinks out of the project or around a loop', (t) => {
 // system delay falls inside the timing below. (That module imports only Node built-ins, which a
 // data: URL module can load.)
 const reachabilitySource = readFileSync(new URL('../src/reachability.js', import.meta.url), 'utf8');
-const { specifiers } = await import(
-  `data:text/javascript;base64,${Buffer.from(`${reachabilitySource}\nexport { specifiers };\n`).toString('base64')}`
+const { specifiers, REGEX_AFTER_WORD } = await import(
+  `data:text/javascript;base64,${Buffer.from(`${reachabilitySource}\nexport { specifiers, REGEX_AFTER_WORD };\n`).toString('base64')}`
 );
 
 // Linear work on 16 times the input takes 16 times as long, a growth exponent of 1 (16 = 16^1);
@@ -119,6 +203,10 @@ test('stays linear on hostile input (no ReDoS)', (t) => {
     // After such a comment: words whose gaps all run through one far "*/" and then a long row of
     // comments, and assignments whose right side is the same far word.
     'i.jsx': '>a/*<*/' + 'a=/*'.repeat(size / 24) + '*/' + '/**/'.repeat(size / 24) + 'b.createRequire(',
+    // Spans read as regular expressions, each a call whose string is read after a comment.
+    'j.js': 'of/require(/**/`'.repeat(size / 16),
+    // Calls whose gaps all run through comments to one long string, which every file's raw read reaches.
+    'k.js': 'require /*'.repeat(size / 20) + '*/(`' + 'a'.repeat(size / 2) + '`',
   });
   const factor = 16;
   const ceiling = 4500; // ms per MB of one scan, about 10 times the old limit (see above)
@@ -204,6 +292,8 @@ test('stays linear on hostile input (no ReDoS)', (t) => {
 
 // Each of these hid the require from the scanner: the quote or "/*" inside a regular
 // expression, or an apostrophe in JSX or HTML text, was read as the start of a string or comment.
+// Since every file is also read as raw text, a require() or import that only looks like one, in a
+// comment or a string, counts as loaded too.
 test('finds imports after regular expressions, JSX text and HTML text that contain quotes', (t) => {
   const dir = tempProject(t);
   const files = {
@@ -220,6 +310,21 @@ test('finds imports after regular expressions, JSX text and HTML text that conta
     'import-equals.ts': "import fs = require('vuln');\n",
     'division.js': "const a = b / c; const d = e / f;\nconst x = require('vuln');\n",
     'open-template.js': "const x = require('vuln');\nconst t = `never closed\nconst y = require('later');\n",
+    // A string that starts inside a span read as a regular expression and ends after it.
+    'regex-string-past-span.js': "const of = 2;\nmodule.exports = of / '/ + '; require('vuln'); //';\n",
+    // "/" after "}" read as a division when it starts a regular expression.
+    'brace-regex.js': "{} /'/; require('vuln') //'\n",
+    // HTML-like comments, which CommonJS reads as line comments.
+    'html-open-comment.js': "require(<!-- c\n'vuln');\n",
+    'html-close-comment.js': "require(\n--> c\n'vuln');\n",
+    // A line comment ends at CR, U+2028 or U+2029 too.
+    'cr-comment.js': "require(// c\r'vuln');\n",
+    'ls-comment.js': "require(// c\u2028'vuln');\n",
+    // An escape in a name is decoded: \u0072equire is require.
+    'escaped-name.js': "\\u0072equire('vuln');\n",
+    'escaped-name-braced.js': "req\\u{75}ire.\\u0072esolve(`vuln`);\n",
+    // A Vue template's call is read like code: a template literal or comment counts too.
+    'template-literal.vue': "<template><img :src=\"require(/*c*/ `vuln`)\"></template>\n",
   };
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
   writeFileSync(join(dir, 'comment.js'), "// const y = require('commented');\n/* import z from 'commented' */\nconst s = \"require('in-string')\";\n");
@@ -227,9 +332,70 @@ test('finds imports after regular expressions, JSX text and HTML text that conta
   const found = new Set(imports.get('vuln').runtime.map((loc) => loc.split(':')[0]));
   assert.deepEqual([...found].sort(), Object.keys(files).sort());
   assert.ok(imports.get('later'), 'text after an unclosed template literal is still searched');
-  assert.equal(imports.has('commented'), false);
-  assert.equal(imports.has('in-string'), false);
+  assert.deepEqual(imports.get('commented')?.runtime, ['comment.js:1', 'comment.js:2']);
+  assert.deepEqual(imports.get('in-string')?.runtime, ['comment.js:3']);
   assert.deepEqual(imports.get('vuln').runtime.filter((loc) => loc.startsWith('template-text.vue')), ['template-text.vue:5']);
+});
+
+// After a keyword used as a name (foo.return, this.#in, or `of` as a variable), "/" is a division.
+// Read as the start of a regular expression, it hid the require() or import() it divides by, so
+// a package Node loads counted as not imported. Every word in REGEX_AFTER_WORD is tried, and a
+// call inside a span still read as a regular expression counts as loaded too.
+test('finds require() and import() after "/" that follows a keyword used as a name', (t) => {
+  const cases = [];
+  for (const word of REGEX_AFTER_WORD) {
+    cases.push(
+      `const foo = { ${word}: 1 };\nmodule.exports = foo.${word} / require('vuln') / 1;\n`,
+      `module.exports = foo?.${word} / import('vuln') / 1;\n`,
+      `class A { #${word} = 1; m() { return this.#${word} / require('vuln') / 1; } }\n`,
+    );
+  }
+  cases.push(
+    "const of = 2;\nmodule.exports = of / require('vuln') / 1;\n", // a word in the set, used as a variable
+    "let n = 0;\nmodule.exports = n++ / require('vuln') / 1;\n", // "/" after "++" is a division too
+    "const foo = { xx: 1 };\nmodule.exports = foo.xx / require('vuln') / 1;\n", // an ordinary property
+    "function f(s) { return /'/.test(s); }\nrequire('vuln');\n", // a real regular expression after return
+  );
+  for (const text of cases) {
+    const lines = [...specifiers(text, 'index.js')].filter((s) => s.name === 'vuln').map((s) => s.line);
+    assert.ok(lines.length, `vuln should be found in: ${text}`);
+    assert.equal(lines[0], text.split('\n').findIndex((l) => l.includes("'vuln'")) + 1, text);
+  }
+  // The division itself is read as one: a regular expression would hide the string 'ejs'.
+  for (const word of REGEX_AFTER_WORD) {
+    const text = `x = foo.${word} / 2; app.set('view engine', 'ejs'); y = 1 / 3;\n`;
+    assert.ok([...specifiers(text, 'index.js', new Set(['ejs']))].some((s) => s.named && s.name === 'ejs'), text);
+  }
+  // Read as a regular expression, the call is still found whatever string form and comments it
+  // uses: each string is decoded as the tokenizer decodes one, and a comment never ends the span.
+  const calls = [
+    'require(`vuln`)', // template literal
+    'require("vuln")',
+    "require('\\u0076uln')", // \uHHHH
+    "require('\\x76uln')", // \xHH
+    "require('\\u{76}uln')", // \u{H...}
+    "require('\\166uln')", // legacy octal (CommonJS)
+    "require('vu\\\nln')", // line continuation
+    "require('vu\\\r\nln')", // line continuation, CRLF
+    "require(/*c*/ 'vuln')", // block comment between "(" and the string
+    "require(/*c*/ `vuln`)",
+    "require(/* a\n b */ 'vuln')", // block comment over two lines
+    "require( // c\n 'vuln')", // line comment
+    "require /*c*/ ('vuln')", // comment between the name and "("
+    'require.resolve(`vuln`)',
+    'import(/*c*/ `vuln`)',
+    "import('\\u{76}uln')",
+  ];
+  for (const call of calls) {
+    for (const prefix of ['const of = 2;\nmodule.exports = of', 'let n = 0;\nmodule.exports = n++', 'const foo = { return: 1 };\nmodule.exports = foo.return']) {
+      const text = `${prefix} / ${call} / 1;\n`;
+      const lines = [...specifiers(text, 'index.js')].filter((s) => s.name === 'vuln').map((s) => s.line);
+      assert.ok(lines.includes(2), `vuln should be found on line 2 in: ${text}`);
+    }
+  }
+  const dir = tempProject(t);
+  writeFileSync(join(dir, 'index.js'), "const foo = { return: 1 };\nmodule.exports = foo.return / require('vuln') / 1;\n");
+  assert.deepEqual(findImports(dir).get('vuln')?.runtime, ['index.js:2']);
 });
 
 // "/*" or "//" in JSX text is text, not a comment. Read as a comment, it hid every import up to
@@ -248,7 +414,7 @@ test('finds imports after "/*" or "//" in JSX text', (t) => {
     'url-template.jsx': "const A = () => <p>http://example.com</p>; const t = `\n`; const x = require('vuln'); const u = `\n`;\n",
   };
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
-  // Real comments still don't count, in JSX and around it.
+  // Calls in real comments, in JSX and around it, count as loaded too (every file is also read as raw text).
   writeFileSync(join(dir, 'comments.jsx'), [
     "// const a = require('commented');",
     "/* const b = require('commented'); */",
@@ -265,7 +431,7 @@ test('finds imports after "/*" or "//" in JSX text', (t) => {
   const found = new Set((imports.get('vuln')?.runtime ?? []).map((loc) => loc.split(':')[0]));
   assert.deepEqual([...found].sort(), Object.keys(files).sort());
   assert.deepEqual(imports.get('vuln').runtime.filter((loc) => loc.startsWith('glob.jsx')), ['glob.jsx:2']);
-  assert.equal(imports.has('commented'), false);
+  assert.deepEqual(imports.get('commented')?.runtime, ['comments.jsx:1', 'comments.jsx:2', 'comments.jsx:4', 'comments.jsx:7']);
   assert.deepEqual(imports.get('plain')?.runtime, ['comments.jsx:9']);
 });
 
@@ -373,7 +539,7 @@ test('after a comment that might be JSX text, an import in a comment or string c
   writeFileSync(join(dir, 'comparison.js'), "const comparison = 2 > 1;\n/* <doc> require('in-comment'); */\nrequire('live');\n");
   writeFileSync(join(dir, 'string.js'), "function example() {}\n/** @returns {string} */\nconst documentation = \"require('in-string')\";\nrequire('live');\n");
   writeFileSync(join(dir, 'template.js'), "function example() {}\n/** @type {string} */\n// import(`in-comment`);\n");
-  // Without such a comment nothing changes: these are the same files with plain comments.
+  // The same files with plain comments: their calls count as loaded too, since every file is also read as raw text.
   writeFileSync(join(dir, 'plain-jsdoc.js'), "function example() {}\n/** a string */\n// require('plain-comment');\n// import(`plain-comment`);\nrequire('live');\n");
   writeFileSync(join(dir, 'plain-comparison.js'), "const comparison = 2 > 1;\n/* doc require('plain-comment'); */\nrequire('live');\n");
   writeFileSync(join(dir, 'plain-string.js'), "function example() {}\n/** returns a string */\nconst documentation = \"require('plain-string')\";\nrequire('live');\n");
@@ -382,8 +548,8 @@ test('after a comment that might be JSX text, an import in a comment or string c
   assert.deepEqual(imports.get('in-comment')?.runtime, ['comparison.js:2', 'jsdoc-type.js:3', 'template.js:3']);
   assert.deepEqual(imports.get('in-string')?.runtime, ['string.js:3']);
   assert.deepEqual(imports.get('live')?.runtime, ['comparison.js:3', 'jsdoc-type.js:4', 'plain-comparison.js:3', 'plain-jsdoc.js:5', 'plain-string.js:4', 'string.js:4']);
-  assert.equal(imports.has('plain-comment'), false);
-  assert.equal(imports.has('plain-string'), false);
+  assert.deepEqual(imports.get('plain-comment')?.runtime, ['plain-block.js:3', 'plain-comparison.js:2', 'plain-jsdoc.js:3', 'plain-jsdoc.js:4']);
+  assert.deepEqual(imports.get('plain-string')?.runtime, ['plain-string.js:3']);
 });
 
 test('files count by their real location, and files too large to read are reported', (t) => {
@@ -410,7 +576,8 @@ test('reads the package name from an import specifier, and ignores URL-style and
 
 test('template interpolations and escaped specifiers retain nested and subsequent imports', (t) => {
   const dir = tempProject(t);
-  writeFileSync(join(dir, 'index.js'), "const value = `text ${require('inside')} tail ${`nested ${require('deep')}`} end`; require('after'); require('esc\\u0061ped');");
+  writeFileSync(join(dir, 'index.js'), "const value = `text ${require('inside')} tail ${`nested ${require('deep')}`} end`; require('after'); require('esc\\u0061ped');\n" +
+    "require('br\\u{61}ced'); require('oct\\141l'); require('cr\\\r\nlf');\n");
   const imports = findImports(dir);
-  for (const name of ['inside', 'deep', 'after', 'escaped']) assert.ok(imports.has(name), name);
+  for (const name of ['inside', 'deep', 'after', 'escaped', 'braced', 'octal', 'crlf']) assert.ok(imports.has(name), name);
 });

@@ -77,15 +77,71 @@ const outside = (path) => path === '..' || path.startsWith('../');
 // Whether a folder is one of the project's npm workspaces ("packages/*", "apps/**", "!x").
 // A local folder that isn't (a "file:./lib" dependency) can't be installed into with
 // `npm install --workspace`.
+// Matching takes up to about pattern length x folder length steps, so both are capped.
+const MAX_WORKSPACE_TEXT = 8192;
+const preview = (text) => JSON.stringify(text.slice(0, 40)) + (text.length > 40 ? '...' : '');
 function workspaceMatcher(pkg, lockRoot) {
   const declared = pkg.workspaces ?? lockRoot?.workspaces;
   const patterns = (Array.isArray(declared) ? declared : Array.isArray(declared?.packages) ? declared.packages : [])
     .filter((x) => typeof x === 'string');
-  const toRegExp = (glob) => new RegExp(`^${glob.replace(/^\.\//, '').replace(/\/+$/, '').split('**').map((part) =>
-    part.split('*').map((text) => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*')}$`);
-  const include = patterns.filter((x) => !x.startsWith('!')).map(toRegExp);
-  const exclude = patterns.filter((x) => x.startsWith('!')).map((x) => toRegExp(x.slice(1)));
-  return (path) => include.some((re) => re.test(path)) && !exclude.some((re) => re.test(path));
+  const long = patterns.find((x) => x.length > MAX_WORKSPACE_TEXT);
+  if (long !== undefined) {
+    throw new Error(`workspace pattern ${preview(long)} is ${long.length} characters long; the limit is ${MAX_WORKSPACE_TEXT}`);
+  }
+  const clean = (glob) => {
+    const text = glob.startsWith('./') ? glob.slice(2) : glob;
+    let end = text.length;
+    while (end > 0 && text[end - 1] === '/') end--;
+    return text.slice(0, end);
+  };
+  const include = patterns.filter((x) => !x.startsWith('!')).map(clean);
+  const exclude = patterns.filter((x) => x.startsWith('!')).map((x) => clean(x.slice(1)));
+  return (path) => {
+    if (!include.length) return false;
+    if (path.length > MAX_WORKSPACE_TEXT) {
+      throw new Error(`lockfile folder ${preview(path)} is ${path.length} characters long; the limit for folders matched against workspace patterns is ${MAX_WORKSPACE_TEXT}`);
+    }
+    return include.some((glob) => globMatch(glob, path)) && !exclude.some((glob) => globMatch(glob, path));
+  };
+}
+
+// A workspace pattern matches the whole path: "**" matches any text, "*" any text without "/"
+// ("***" is "**" then "*"), and every other character matches itself. A regular expression
+// backtracks here ("a*a*...a*b" took hours), so this matcher keeps one retry point for the last
+// "*" and one for the last "**". Earlier ones never need retrying: taking the shortest text
+// for them leaves the most room for the rest. A match takes at most about pattern length x
+// path length steps.
+function globMatch(glob, path) {
+  let g = 0, p = 0;
+  let star = -1, starEnd = 0; // after the last "*": where the glob resumes, and where its text ends
+  let any = -1, anyEnd = 0; // the same for the last "**"
+  let slash = -1; // where this try from the last "**" first matched a "/"
+  while (g < glob.length || p < path.length) {
+    if (glob[g] === '*' && glob[g + 1] === '*') {
+      g += 2;
+      [any, anyEnd, star, slash] = [g, p, -1, -1];
+    } else if (glob[g] === '*') {
+      g++;
+      [star, starEnd] = [g, p];
+    } else if (g < glob.length && p < path.length && glob[g] === path[p]) {
+      if (slash < 0 && path[p] === '/') slash = p;
+      g++;
+      p++;
+    } else if (star >= 0 && starEnd < path.length && path[starEnd] !== '/') {
+      g = star;
+      p = ++starEnd;
+    } else if (any >= 0 && anyEnd < path.length) {
+      // Retry after the "**", one character later. If a "*" was tried to the end of the path,
+      // no later start fits. If one stopped at a "/", no start before this try's first "/"
+      // (or that one) fits either: it would meet the same "/" at the same place in the pattern.
+      if (star >= 0 && starEnd >= path.length) return false;
+      anyEnd = star >= 0 ? (slash >= 0 ? slash : starEnd) + 1 : anyEnd + 1;
+      [g, p, star, slash] = [any, anyEnd, -1, -1];
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 // A registry tarball URL names the package and version inside it (".../@s/x/-/x-1.2.3.tgz").
@@ -105,11 +161,19 @@ function tarballMismatch(entry, realName) {
   const noBuild = (v) => String(v).replace(/\+[^+]*$/, ''); // "1.0.0+build" ships as x-1.0.0.tgz
   return name !== realName || noBuild(m[2]) !== `${name.split('/').pop()}-${noBuild(entry.version)}`;
 }
+// What npm writes as "resolved" for a git, file or URL dependency. Anything else (an
+// "npm:x@1.0.0" spec, say) can be installed from the registry.
+const NOT_REGISTRY = /^(?:git(?:\+[a-z]+)?:\/\/|file:|https?:\/\/)/;
 
 export function loadProject(dir) {
   const pkgPath = join(dir, 'package.json');
   const lockPath = join(dir, 'package-lock.json');
   if (!existsSync(pkgPath)) throw new Error(`no package.json in ${dir}`);
+  // npm ignores package-lock.json when there is an npm-shrinkwrap.json, so the tree read here
+  // would not be the one npm installs.
+  if (existsSync(join(dir, 'npm-shrinkwrap.json'))) {
+    throw new Error(`${dir} has an npm-shrinkwrap.json, which npm installs from instead of package-lock.json; sca-triage reads only package-lock.json`);
+  }
   if (!existsSync(lockPath)) {
     throw new Error(`no package-lock.json in ${dir} (run "npm install --package-lock-only" first)`);
   }
@@ -129,7 +193,7 @@ export function loadProject(dir) {
     if (!safePath(path)) throw new Error(`unsupported lockfile path ${path}`);
     validateManifest(entry, `lockfile entry ${path || '(root)'}`);
     if (path.includes('node_modules/') && !entry.link && (typeof entry.version !== 'string' || !parse(entry.version))) {
-      if (typeof entry.resolved !== 'string' || TARBALL.test(entry.resolved)) {
+      if (typeof entry.resolved !== 'string' || !NOT_REGISTRY.test(entry.resolved) || TARBALL.test(entry.resolved)) {
         throw new Error(`lockfile entry ${path} has an invalid or missing version`);
       }
       unversioned.add(path);

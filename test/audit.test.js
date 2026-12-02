@@ -94,8 +94,19 @@ test('lockfiles npm really writes still load: skipped peers, outside file: folde
   const loaded = loadProject(git);
   assert.deepEqual(loaded.installs.map((i) => i.name), ['a']);
   assert.match(loaded.warnings[0], /node_modules\/g has no version/);
-  // From the registry and no version stays an error: npm would install it unscanned.
-  assert.throws(() => loadProject(project(t, { dependencies: { x: '1.0.0' } }, { 'node_modules/x': { resolved: tgz('x-1.0.0') } })), /invalid or missing version/);
+  // The same for the other forms npm writes: git, file: and URL sources, and a version npm copied
+  // unchanged from a git dependency's package.json.
+  for (const entry of [{ resolved: 'git+file:///repo/g#0123456789abcdef0123456789abcdef01234567' },
+    { resolved: 'git://example.com/g.git#0123456789abcdef0123456789abcdef01234567' }, { resolved: 'file:../g.tgz' },
+    { resolved: 'https://example.com/g.tgz' }, { version: '1.0', resolved: 'git+https://example.com/g.git#0123456789abcdef0123456789abcdef01234567' }]) {
+    assert.match(loadProject(project(t, { dependencies: { g: '*' } }, { 'node_modules/g': entry })).warnings[0], /node_modules\/g has no version/);
+  }
+  // From the registry and no version stays an error: npm would install it unscanned. So does a
+  // "resolved" that is a registry spec instead of a git, file: or URL source.
+  for (const entry of [{ resolved: tgz('x-1.0.0') }, { version: '=1.0.0', resolved: 'npm:x@1.0.0' }, { resolved: 'npm:x@1.0.0' },
+    { version: 'latest', resolved: 'npm:x@latest' }, { resolved: 'x@1.0.0' }, { resolved: '' }]) {
+    assert.throws(() => loadProject(project(t, { dependencies: { x: '1.0.0' } }, { 'node_modules/x': entry })), /invalid or missing version/);
+  }
 });
 
 test('a local file: package that is not a workspace gets a manual upgrade, not `npm install --workspace`', async (t) => {

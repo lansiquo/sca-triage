@@ -121,6 +121,44 @@ test('scan exits 1 when a finding meets --fail-on and 0 when none does, with --j
   }
 });
 
+// The default gate (--fail-on P1) must fail whenever Node loads the vulnerable package, however
+// the load is written; each control is the same load written the ordinary way.
+test('scan fails the default gate for every way the project loads a vulnerable package', async (t) => {
+  const cases = {
+    'a keyword property divided by require()': { 'src/index.js': "const foo = { return: 1 };\nmodule.exports = foo.return / require('web-lib') / 1;\n" },
+    'a variable named of divided by require() of a template literal': { 'src/index.js': 'const of = 2;\nmodule.exports = of / require(`web-lib`) / 1;\n' },
+    'a variable named of divided by require() of an escaped string': { 'src/index.js': "const of = 2;\nmodule.exports = of / require('\\u0077eb-lib') / 1;\n" },
+    'a variable named of divided by require() with a comment': { 'src/index.js': "const of = 2;\nmodule.exports = of / require(/*c*/ 'web-lib') / 1;\n" },
+    'n++ divided by require() of a template literal': { 'src/index.js': 'let n = 1;\nmodule.exports = n++ / require(`web-lib`) / 1;\n' },
+    'an ordinary property divided by require() (control)': { 'src/index.js': "const foo = { xx: 1 };\nmodule.exports = foo.xx / require('web-lib') / 1;\n" },
+    'a variable named of divided by require() of a plain string (control)': { 'src/index.js': "const of = 2;\nmodule.exports = of / require('web-lib') / 1;\n" },
+    'a string that starts inside a regex span and ends after it': { 'src/index.js': "const of = 2;\nmodule.exports = of / '/ + '; require('web-lib'); //';\n" },
+    'a regex after }': { 'src/index.js': "{} /'/; require('web-lib') //'\n" },
+    'an HTML-like comment between ( and the string': { 'src/index.js': "require(<!-- c\n'web-lib');\n" },
+    'an escaped require': { 'src/index.js': "\\u0072equire('web-lib');\n" },
+    'an extensionless file required by path': { 'src/index.js': "require('./payload');\n", 'src/payload': "require('web-lib');\n" },
+    'the same file named payload.js (control)': { 'src/index.js': "require('./payload.js');\n", 'src/payload.js': "require('web-lib');\n" },
+    'a file in the root dist/ folder required by path': { 'src/index.js': "require('../dist/entry.cjs');\n", 'dist/entry.cjs': "require('web-lib');\n" },
+    'a .txt file required by path': { 'src/index.js': "require('../entry.txt');\n", 'entry.txt': "require('web-lib');\n" },
+    'an extensionless package.json main': { 'src/index.js': '', 'package.json': JSON.stringify({ name: 'fixture-project', version: '1.0.0', private: true, main: 'app', dependencies: { 'web-lib': '2.0.0', 'unused-lib': '1.0.0' }, devDependencies: { 'test-lib': '3.0.0' } }), 'app': "require('web-lib');\n" },
+  };
+  await withRegistry(async (url) => {
+    for (const [label, files] of Object.entries(cases)) {
+      const dir = mkdtempSync(join(tmpdir(), 'sca-load-'));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      cpSync(fixture, dir, { recursive: true });
+      for (const [file, text] of Object.entries(files)) {
+        mkdirSync(join(dir, ...file.split('/').slice(0, -1)), { recursive: true });
+        writeFileSync(join(dir, ...file.split('/')), text);
+      }
+      const r = await runAsync(['scan', dir], { SCA_TRIAGE_REGISTRY: url });
+      assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+      assert.match(r.stdout, /\[P1\] web-lib@2\.0\.0/, label);
+      assert.match(r.stdout, /Gate \(--fail-on P1\): FAIL/, label);
+    }
+  });
+});
+
 // Bad input must stop before any project is read or changed: /missing doesn't exist, and
 // each error is about the option, never about a missing package.json.
 test('usage errors exit 2 before anything is read or changed', () => {
