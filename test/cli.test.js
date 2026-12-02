@@ -135,8 +135,14 @@ test('usage errors exit 2 before anything is read or changed', () => {
     [['scan', missing, '--sbom'], /--sbom requires a value/],
     [['scan', missing, '--sbom', '--json'], /--sbom requires a value/],
     [['scan', missing, '--malicious-advisories'], /--malicious-advisories requires a value/],
+    [['scan', missing, '--vex'], /--vex requires a value/],
+    [['scan', missing, '--vex', '--sbom', 'x'], /--vex requires a value/],
+    // One file can't hold two outputs: the second would silently replace the first.
+    [['scan', missing, '--vex', 'out.json', '--sbom', 'out.json'], /--vex and --sbom must name different files/],
+    [['scan', missing, '--vex', 'out.json', '--markdown', './out.json'], /--vex and --markdown must name different files/],
     ...['plan', 'fix'].flatMap((cmd) => [
       [[cmd, missing, '--sbom', 'x'], new RegExp(`${cmd} does not support option sbom`)],
+      [[cmd, missing, '--vex', 'x'], new RegExp(`${cmd} does not support option vex`)],
       [[cmd, missing, '--malicious-advisories', 'x'], new RegExp(`${cmd} does not support option malicious-advisories`)],
     ]),
     [['plan', missing, '--min-priority'], /--min-priority requires a value/],
@@ -171,43 +177,60 @@ test('fix with nothing to upgrade changes no files, exits 0 and still writes the
   }
 });
 
-test('--help lists --sbom and --malicious-advisories', () => {
+test('--help lists --sbom, --vex and --malicious-advisories', () => {
   const r = run('--help');
-  assert.match(r.stdout, /scan \[dir\][^\n]*\n\s+\[--sbom <file>\] \[--malicious-advisories <dir>\]/);
+  assert.match(r.stdout, /scan \[dir\][^\n]*\n\s+\[--sbom <file>\] \[--vex <file>\] \[--malicious-advisories <dir>\]/);
+  assert.match(r.stdout, /--vex writes a CycloneDX 1\.5 VEX/);
 });
 
 // scannedAt is the only field that differs between two runs of the same scan.
 const sameRun = (json) => JSON.stringify({ ...JSON.parse(json), scannedAt: 'x' });
 
-test('scan --sbom writes a CycloneDX SBOM and changes neither the exit status nor the other output', async (t) => {
+// --sbom and --vex, alone and combined (F-1.1, F-1.2).
+test('scan --sbom and --vex write CycloneDX files and change neither the exit status nor the other output', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sca-sbom-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   cpSync(fixture, join(dir, 'app'), { recursive: true });
   const app = join(dir, 'app');
+  const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
   await withRegistry(async (url) => {
     const env = { SCA_TRIAGE_REGISTRY: url };
     const statuses = [];
-    for (const extra of [[], ['--json'], ['--fail-on', 'none']]) {
-      const sbom = join(dir, `sbom${extra.join('')}.json`);
-      const plain = await runAsync(['scan', app, ...extra], env);
-      const withSbom = await runAsync(['scan', app, ...extra, '--sbom', sbom], env);
-      assert.equal(withSbom.status, plain.status, withSbom.stderr);
-      statuses.push(withSbom.status);
-      assert.equal(withSbom.stderr, plain.stderr);
-      if (extra[0] === '--json') assert.equal(sameRun(withSbom.stdout), sameRun(plain.stdout));
-      else assert.equal(withSbom.stdout, plain.stdout);
-      const bom = JSON.parse(readFileSync(sbom, 'utf8'));
-      assert.equal(bom.bomFormat, 'CycloneDX');
-      assert.equal(bom.specVersion, '1.5');
-      assert.equal(bom.components.length, 5);
-      assert.equal(bom.metadata.tools.components[0].version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+    for (const outputs of [['--sbom'], ['--vex'], ['--sbom', '--vex']]) {
+      for (const extra of [[], ['--json'], ['--fail-on', 'none']]) {
+        const files = outputs.map((o) => [o, join(dir, `${o.slice(2)}${outputs.length}${extra.join('')}.json`)]);
+        const plain = await runAsync(['scan', app, ...extra], env);
+        const withFiles = await runAsync(['scan', app, ...extra, ...files.flat()], env);
+        assert.equal(withFiles.status, plain.status, withFiles.stderr);
+        statuses.push(withFiles.status);
+        assert.equal(withFiles.stderr, plain.stderr);
+        if (extra[0] === '--json') assert.equal(sameRun(withFiles.stdout), sameRun(plain.stdout));
+        else assert.equal(withFiles.stdout, plain.stdout);
+        const docs = Object.fromEntries(files.map(([o, file]) => [o, JSON.parse(readFileSync(file, 'utf8'))]));
+        for (const bom of Object.values(docs)) {
+          assert.equal(bom.bomFormat, 'CycloneDX');
+          assert.equal(bom.specVersion, '1.5');
+          assert.equal(bom.metadata.tools.components[0].version, version);
+        }
+        if (docs['--sbom']) assert.equal(docs['--sbom'].components.length, 5);
+        if (docs['--vex']) {
+          // The fixture's one finding: web-lib, imported, under the registry's one advisory.
+          const summary = extra[0] === '--json' ? JSON.parse(plain.stdout).summary : null;
+          if (summary) assert.equal(docs['--vex'].vulnerabilities.length, summary.advisories);
+          assert.deepEqual(docs['--vex'].components.map((c) => [c['bom-ref'], c.purl]), [['node_modules/web-lib', 'pkg:npm/web-lib@2.0.0']]);
+          assert.deepEqual(docs['--vex'].vulnerabilities.map((v) => [v.id, v.source.url, v.analysis.state, v.affects]), [
+            ['GHSA-test-0001', 'https://github.com/advisories/GHSA-test-0001', 'in_triage', [{ ref: 'node_modules/web-lib' }]],
+          ]);
+        }
+      }
     }
-    assert.deepEqual(statuses, [1, 1, 0]); // the gate fails at P1 and passes with none, with or without --sbom
+    // The gate fails at P1 and passes with none, with or without the files.
+    assert.deepEqual(statuses, [1, 1, 0, 1, 1, 0, 1, 1, 0]);
   });
 });
 
-// A scan that fails writes no SBOM: a missing file can't be mistaken for a clean one.
-test('scan exits 2 and writes no SBOM when the scan fails', async (t) => {
+// A scan that fails writes no SBOM or VEX: a missing file can't be mistaken for a clean one.
+test('scan exits 2 and writes no SBOM or VEX when the scan fails', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sca-sbom-fail-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   cpSync(fixture, join(dir, 'app'), { recursive: true });
@@ -217,14 +240,15 @@ test('scan exits 2 and writes no SBOM when the scan fails', async (t) => {
   lock.packages['node_modules/../../etc'] = { version: '1.0.0' };
   writeFileSync(join(bad, 'package-lock.json'), JSON.stringify(lock));
   const sbom = join(dir, 'sbom.json');
+  const vex = join(dir, 'vex.json');
   // A malformed registry response, an unsupported lockfile path, a bad advisory folder.
-  const malformed = await withRegistry((url) => runAsync(['scan', join(dir, 'app'), '--sbom', sbom], { SCA_TRIAGE_REGISTRY: url }), []);
+  const malformed = await withRegistry((url) => runAsync(['scan', join(dir, 'app'), '--sbom', sbom, '--vex', vex], { SCA_TRIAGE_REGISTRY: url }), []);
   assert.equal(malformed.status, 2);
   assert.match(malformed.stderr, /advisory response/);
-  const badPath = run('scan', bad, '--sbom', sbom);
+  const badPath = run('scan', bad, '--sbom', sbom, '--vex', vex);
   assert.equal(badPath.status, 2);
   assert.match(badPath.stderr, /unsupported lockfile path/);
-  const badAdvisories = run('scan', join(dir, 'app'), '--sbom', sbom, '--malicious-advisories', join(dir, 'missing'));
+  const badAdvisories = run('scan', join(dir, 'app'), '--sbom', sbom, '--vex', vex, '--malicious-advisories', join(dir, 'missing'));
   assert.equal(badAdvisories.status, 2);
   assert.match(badAdvisories.stderr, /does not exist/);
   const hostile = [];
@@ -238,15 +262,25 @@ test('scan exits 2 and writes no SBOM when the scan fails', async (t) => {
     const folder = join(dir, `case-${hostile.length}`);
     mkdirSync(folder);
     writeFileSync(join(folder, `${name}.json`), content);
-    const r = run('scan', join(dir, 'app'), '--sbom', sbom, '--malicious-advisories', folder);
+    const r = run('scan', join(dir, 'app'), '--sbom', sbom, '--vex', vex, '--malicious-advisories', folder);
     assert.equal(r.status, 2, name);
     assert.match(r.stderr, message);
     hostile.push(r);
   }
-  for (const r of [malformed, badPath, badAdvisories, ...hostile]) {
+  // A --vex path that is a folder, or inside one that doesn't exist, is an error, not a traceback.
+  const unwritable = [];
+  for (const target of [dir, join(dir, 'missing', 'vex.json')]) {
+    const r = await withRegistry((url) => runAsync(['scan', join(dir, 'app'), '--vex', target], { SCA_TRIAGE_REGISTRY: url }));
+    assert.equal(r.status, 2, target);
+    assert.match(r.stderr, /^sca-triage: E(ISDIR|NOENT)/);
+    assert.equal(r.stdout, '');
+    unwritable.push(r);
+  }
+  for (const r of [malformed, badPath, badAdvisories, ...hostile, ...unwritable]) {
     assert.doesNotMatch(r.stderr, /\n\s+at |[\u0000-\u0009\u000b-\u001f]/); // no stack trace, no raw control characters
   }
   assert.equal(existsSync(sbom), false);
+  assert.equal(existsSync(vex), false);
 });
 
 const MALICIOUS = fileURLToPath(new URL('./fixtures/malicious', import.meta.url));

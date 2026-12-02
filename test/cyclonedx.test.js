@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { triage } from '../src/triage.js';
-import { toCycloneDx, purl } from '../src/cyclonedx.js';
+import { toCycloneDx, toVex, purl } from '../src/cyclonedx.js';
+import { REACHABILITY_RANK } from '../src/reachability.js';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 const offline = { advisoryLookup: async () => ({}), versionLookup: async () => [] };
@@ -143,4 +144,139 @@ test('hostile lockfiles fail closed or give a valid SBOM', async (t) => {
 
 test('the assertion helper fails on a shared bom-ref', () => {
   assert.throws(() => assertUniqueRefs({ components: [{ 'bom-ref': 'node_modules/a' }, { 'bom-ref': 'node_modules/a' }] }), /duplicate bom-ref/);
+});
+
+// VEX (F-1.2). Offline advisories: every installed package gets one advisory, and lodash and
+// web-lib get a second, so a finding with two advisories is covered.
+const advisory = (id, extra = {}) => ({
+  ghsa: id, title: 't', severity: 'high', vulnerableVersions: '>=0.0.0', url: `https://github.com/advisories/${id}`, cwe: [], cvss: null, ...extra,
+});
+const withAdvisories = (extra = () => []) => ({
+  advisoryLookup: async (installs) => Object.fromEntries(installs.map((i) => [i.name, [advisory(`GHSA-1-${i.name}`), ...extra(i.name)]])),
+  versionLookup: async () => [],
+});
+const twoForSome = withAdvisories((name) => (['lodash', 'web-lib'].includes(name) ? [advisory(`GHSA-2-${name}`)] : []));
+const vexOf = async (dir, lookups = twoForSome) => {
+  const result = await triage(dir, lookups);
+  return { result, vex: toVex(result, '0.0.0-test') };
+};
+
+// Every VEX document a test builds goes through this: each affects[].ref names exactly one
+// component of the same document.
+function assertRefsResolve(vex) {
+  assertUniqueRefs(vex);
+  const refs = new Set(vex.components.map((c) => c['bom-ref']));
+  for (const v of vex.vulnerabilities) {
+    assert.ok(v.affects.length > 0, `${v.id} affects nothing`);
+    for (const a of v.affects) assert.ok(refs.has(a.ref), `affects[].ref ${JSON.stringify(a.ref)} matches no component`);
+  }
+}
+
+test('VEX: one CycloneDX 1.5 vulnerability per advisory of every finding, with its ID and source URL', async () => {
+  const { result, vex } = await vexOf(fixture('project'));
+  assertRefsResolve(vex);
+  assert.equal(vex.bomFormat, 'CycloneDX');
+  assert.equal(vex.specVersion, '1.5');
+  assert.match(vex.serialNumber, /^urn:uuid:[0-9a-f-]{36}$/);
+  assert.equal(vex.metadata.tools.components[0].name, 'sca-triage');
+  const expected = result.findings.flatMap((f) => f.advisories.map((a) => [a.ghsa, a.url, f.path]));
+  assert.ok(result.findings.some((f) => f.advisories.length === 2), 'fixture has a finding with two advisories');
+  assert.deepEqual(vex.vulnerabilities.map((v) => [v.id, v.source.url, v.affects[0].ref]), expected);
+  assert.ok(vex.vulnerabilities.every((v) => v.source.name === 'GitHub Advisory Database' && v.affects.length === 1));
+});
+
+test('VEX: no finding is omitted: finding-and-advisory pairs equal summary.advisories', async () => {
+  for (const [name, lookups] of [['project', twoForSome], ['project', withAdvisories()], ['alias-twice', twoForSome], ['workspaces', twoForSome], ['project', offline]]) {
+    const { result, vex } = await vexOf(fixture(name), lookups);
+    assertRefsResolve(vex);
+    const pairs = new Set(vex.vulnerabilities.flatMap((v) => v.affects.map((a) => `${v.id}\u0000${a.ref}`)));
+    assert.equal(pairs.size, result.summary.advisories, name);
+    assert.equal(vex.vulnerabilities.length, result.summary.advisories, name);
+  }
+});
+
+test('VEX: every affected copy is a component with the bom-ref and purl the SBOM gives it', async () => {
+  const { result, vex } = await vexOf(fixture('project'));
+  const sbom = toCycloneDx(result, '0.0.0-test');
+  const affected = new Set(result.findings.map((f) => f.path));
+  assert.equal(affected.size, 5);
+  const byRef = (list) => [...list].sort((x, y) => x['bom-ref'].localeCompare(y['bom-ref']));
+  assert.deepEqual(byRef(vex.components), byRef(sbom.components.filter((c) => affected.has(c['bom-ref']))));
+});
+
+test('VEX: two aliases of one package and version are two components, each affects[].ref names one', async () => {
+  const { vex } = await vexOf(fixture('alias-twice'));
+  assertRefsResolve(vex);
+  assert.deepEqual(vex.components.map((c) => [c['bom-ref'], c.purl]), [
+    ['node_modules/a', 'pkg:npm/lodash@4.17.20'],
+    ['node_modules/b', 'pkg:npm/lodash@4.17.20'],
+  ]);
+  assert.deepEqual(vex.vulnerabilities.map((v) => [v.id, v.affects.map((a) => a.ref)]), [
+    ['GHSA-1-lodash', ['node_modules/a']],
+    ['GHSA-2-lodash', ['node_modules/a']],
+    ['GHSA-1-lodash', ['node_modules/b']],
+    ['GHSA-2-lodash', ['node_modules/b']],
+  ]);
+});
+
+// A level is evidence for triage, never a claim that the vulnerability can't be exploited.
+test('VEX: every reachability level is in_triage with no justification, and the detail says import-level', async () => {
+  const { result } = await vexOf(fixture('project'));
+  const base = result.findings[0];
+  const levels = Object.keys(REACHABILITY_RANK);
+  assert.deepEqual([...levels].sort(), ['config-only', 'imported', 'named', 'not-imported', 'test-only', 'via-imported']);
+  const vex = toVex({ ...result, findings: levels.map((level, i) => ({ ...base, path: `node_modules/l${i}`, reachability: level })) }, '0.0.0-test');
+  assertRefsResolve(vex);
+  assert.equal(vex.vulnerabilities.length, levels.length);
+  for (const [i, v] of vex.vulnerabilities.entries()) {
+    assert.deepEqual(Object.keys(v.analysis), ['state', 'detail'], levels[i]);
+    assert.equal(v.analysis.state, 'in_triage', levels[i]);
+    assert.ok(v.analysis.detail.includes(`Reachability: ${levels[i]}.`), v.analysis.detail);
+    assert.match(v.analysis.detail, /import-level, not a call graph/);
+  }
+  assert.doesNotMatch(JSON.stringify(vex), /not_affected|justification|exploitable|resolved/);
+});
+
+test('the VEX assertion helper fails on a reference that matches no component', () => {
+  const vex = { components: [{ 'bom-ref': 'node_modules/a' }], vulnerabilities: [{ id: 'GHSA-x', affects: [{ ref: 'node_modules/b' }] }] };
+  assert.throws(() => assertRefsResolve(vex), /matches no component/);
+});
+
+// H1: lockfile names, versions and paths and advisory text are untrusted. They reach the VEX file
+// only as JSON strings, and a URL that is not a string is left out rather than written as-is.
+test('VEX: hostile lockfile and advisory text stays inert JSON', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-vex-hostile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const evil = 'lodash\u001b]0;pwned\u0007\n::error::x';
+  const long = 'x'.repeat(100000);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'p\u001b[2J', dependencies: { foo: 'npm:lodash@1.0.0', '\u00e9\u202e': '1.0.0' } }));
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'p\u001b[2J', dependencies: { foo: 'npm:lodash@1.0.0', '\u00e9\u202e': '1.0.0' } },
+      'node_modules/foo': { name: evil, version: '1.0.0' },
+      'node_modules/\u00e9\u202e': { version: '1.0.0' },
+    },
+  }));
+  const hostile = {
+    advisoryLookup: async (installs) => Object.fromEntries(installs.map((i) => [i.name, [
+      advisory('GHSA-\u001b[31m\n::warning::y', { url: `https://example.test/${long}\u0000"},{"id":"injected`, title: '\u001b]8;;x\u0007' }),
+      advisory('GHSA-nourl', { url: { toString: 'x' } }),
+    ]])),
+    versionLookup: async () => [],
+  };
+  const { result, vex } = await vexOf(dir, hostile);
+  assertRefsResolve(vex);
+  assert.equal(vex.vulnerabilities.length, result.summary.advisories);
+  assert.equal(result.summary.advisories, 4);
+  const text = JSON.stringify(vex, null, 2);
+  assert.doesNotMatch(text, /[\u0000-\u0009\u000b-\u001f]/); // only the file's own line breaks are raw
+  const back = JSON.parse(text);
+  assert.deepEqual(back, vex);
+  assert.deepEqual(back.components.map((c) => [c['bom-ref'], c.name]).sort(), [['node_modules/foo', evil], ['node_modules/\u00e9\u202e', '\u00e9\u202e']]);
+  assert.ok(back.vulnerabilities.some((v) => v.source.url?.length > 100000));
+  assert.ok(!back.vulnerabilities.some((v) => v.id === 'injected'));
+  assert.deepEqual(back.vulnerabilities.filter((v) => v.id === 'GHSA-nourl').map((v) => v.source), [
+    { name: 'GitHub Advisory Database' }, { name: 'GitHub Advisory Database' },
+  ]);
 });
