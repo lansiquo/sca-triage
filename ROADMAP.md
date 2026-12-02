@@ -20,39 +20,45 @@ deployment, workflow, hosting, release or trust-boundary change.
 - The version on the default branch is 1.3.0 (`package.json:3`), the latest GitHub release is
   `v1.3.0`, and 1.3.0 is on npm (`README.md:16-18`). A 1.3.1 security release
   is pending.
-- Commands: `scan`, `plan` and `fix` (`bin/sca-triage.js:12-14`). The GitHub Action runs `scan`
+- Commands: `scan`, `plan` and `fix` (`bin/sca-triage.js:14-17`). The GitHub Action runs `scan`
   only, with two inputs, `path` and `fail-on` (`action.yml:6-12`).
-- Input: npm projects with `package-lock.json` v2 or v3 only (`README.md:126`).
+- Input: npm projects with `package-lock.json` v2 or v3 only (`README.md:127`).
 - Advisory data: the GitHub Advisory Database through the npm registry's bulk advisory endpoint
   (`src/advisories.js:1-3`). This is the only network source `scan` and `plan` use
-  (`ARCHITECTURE.md:52`).
+  (`ARCHITECTURE.md:54`).
 - Reachability is import-level, with six levels; `imported`, `named` and `via-imported` count as
-  loaded (`docs/usage.md:43-51`). It only lowers priority and never hides a finding
-  (`README.md:121-122`).
-- `scan` output: a console table, `--json` and `--markdown <file>` (`docs/usage.md:26-27`). The
-  JSON result already carries the installed inventory (`src/triage.js:213`).
-- A CycloneDX SBOM is written only inside the `fix` evidence folder, by running `npm sbom`
-  (`src/fix.js:460`). `scan` writes no SBOM and no VEX.
-- Exit codes: 0, 1 and 2, with 2 for usage, input and registry errors (`README.md:105-109`). A
-  registry error or malformed response never becomes "no advisories" (`ARCHITECTURE.md:97`).
+  loaded (`docs/usage.md:45-53`). It only lowers priority and never hides a finding
+  (`README.md:122-123`).
+- `scan` output: a console table, `--json`, `--markdown <file>` and `--sbom <file>`
+  (`docs/usage.md:26-28`). The JSON result carries the installed inventory (`src/triage.js:213`).
+- `scan --sbom <file>` writes a CycloneDX 1.5 SBOM built from the lockfile, without running npm
+  (`docs/usage.md:60-61`). `fix` writes its own SBOM inside its evidence folder, by running
+  `npm sbom` (`src/fix.js:460`). `scan` writes no VEX.
+- `scan --malicious-advisories <dir>` lists the installed copies that match OSV malicious-package
+  advisories in a local folder and downloads nothing (`docs/usage.md:73-75`). A match does not
+  change the exit code (`docs/usage.md:85-87`).
+- Exit codes: 0, 1 and 2, with 2 for usage, input and registry errors (`README.md:106-110`). A
+  registry error or malformed response never becomes "no advisories" (`ARCHITECTURE.md:99`).
 - The tool has no dependencies of its own (`README.md:9`; `package.json` has no `dependencies`
   field) and needs Node.js 20 or newer (`package.json:27`).
 - A publish workflow publishes versions after 1.3.0 to npm with provenance
   (`CONTRIBUTING.md:40-45`).
 - Out of scope today: other package managers, call-graph reachability, and vulnerabilities missing
-  from the GitHub Advisory Database (`ARCHITECTURE.md:114-117`).
+  from the GitHub Advisory Database (`ARCHITECTURE.md:114-119`).
 
 ## Where to start
 
-Start with Step 1. Its three items add evidence that `scan` can already derive from data it holds:
-the lockfile inventory becomes a CycloneDX SBOM, the reachability levels become CycloneDX VEX
-statements, and a local file of malicious-package advisories is matched against the lockfile. None
-changes an exit code, what the gate fails on, the network calls the tool makes, or its
-dependencies, and each is tested offline with fixtures. F-1.1 and F-1.3 need no owner decision.
-F-1.2 is marked `Needs owner`; F-1.3 does not wait for it.
+Step 1 is the current step. Its items add evidence that `scan` can derive from data it holds.
+F-1.1 and F-1.3 are done: the lockfile inventory becomes a CycloneDX SBOM, and a local folder of
+malicious-package advisories is matched against the lockfile. F-1.2 is next: the reachability
+levels become CycloneDX VEX statements. It is marked `Needs owner`, and that decision is made.
+F-1.4 follows F-1.2, is marked `Needs owner` and waits for its own decision. No Step 1 item changes
+an exit code, what the gate fails on, the network calls the tool makes, or its dependencies, and
+each is tested offline with fixtures.
 
-Inside Step 1 the SBOM comes first because the VEX file refers to components by the identifiers
-the SBOM gives them, and the malicious-package flag reuses the same inventory. Steps 2 and later
+Inside Step 1 the SBOM came first because the VEX file refers to components by the identifiers
+the SBOM gives them, and the malicious-package flag reuses the same inventory. F-1.4 comes last
+because it changes statements that F-1.2 writes. Steps 2 and later
 change what the gate fails on, add lockfile formats or add network sources; most of their items
 wait for an owner decision.
 
@@ -91,7 +97,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 ### F-1.2 CycloneDX VEX from reachability verdicts
 
 - Status: planned
-- Owner: Needs owner
+- Owner: Needs owner (decided)
 - Why: every finding already carries a reachability level (`src/triage.js:158`), but `scan` has no
   standard machine-readable way to pass that evidence to tools that read VEX. Import analysis has
   documented limits (`docs/usage.md:130-133`), so a level is evidence for triage, not proof that
@@ -153,6 +159,19 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
   `test/malicious.test.js`, `test/fixtures/malicious/`, `test/cli.test.js`, `docs/usage.md`,
   `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CHANGELOG.md`
 - Size: M
+
+### F-1.4 `not_affected` VEX statements for findings shown unreachable
+
+- Status: planned
+- Owner: Needs owner
+- Why: Tools that read VEX act on a `not_affected` statement, so this item waits for a recorded
+  owner decision; until then F-1.2 keeps every statement `in_triage` (`docs/usage.md:167-170`).
+- Acceptance:
+  - Written when the owner decision is recorded; until then no `not_affected` statement is
+    produced.
+- Out of scope: Everything until the owner decision.
+- Touches: Decided with the acceptance.
+- Size: L
 
 ## Step 2: A gate teams can keep switched on
 
