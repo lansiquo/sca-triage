@@ -14,6 +14,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   real name for an aliased copy) and a `bom-ref` that is the copy's lockfile path, so two copies of
   one package and version stay apart. The exit code and the other output don't change, and a
   failed scan exits with code 2 and writes no SBOM. `plan` and `fix` reject the option. [F-1.1]
+- **CycloneDX VEX from `scan` (`--vex <file>`).** `sca-triage scan . --vex vex.json` writes a
+  CycloneDX 1.5 JSON VEX file with one `vulnerabilities` entry per advisory of each finding (as
+  many as `summary.advisories`), each with the advisory ID, its source URL and an `affects[].ref`
+  to the copy's component, which has the `bom-ref` and `purl` the SBOM gives it. Every entry has
+  `analysis.state` `in_triage` and no justification, at every reachability level, and
+  `analysis.detail` names the level and says the analysis is import-level, not a call graph: the
+  `analysis.state` is never `not_affected`. Advisory IDs and URLs are copied as given and may
+  contain that text. The exit code and the other output don't change. `--vex`, `--sbom` and
+  `--markdown` must name different files: equal paths, symbolic links in any path component and
+  hard links to the same existing file exit 2 before any output is written. A failed scan exits
+  with code 2 and writes no VEX.
+  `plan` and `fix` reject the option. [F-1.2]
 - **Malicious-package flag from local OSV advisories (`--malicious-advisories <dir>`).** `scan`
   reads the OSV files in a folder you supply, with no download, and lists every installed copy
   that a `MAL-` record for npm names, by real package name and by `versions` or a `SEMVER` range,
@@ -40,6 +52,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command that moves `v1` by hand. [W-sca-triage-11]
 
 ### Fixed
+- `scan` now rejects output options that name the same file through a symbolic or hard link,
+  before writing any output. For example, `--sbom real/out.json --vex link/out.json` exits 2
+  when `link` points to `real`, preserving any existing file. [W-sca-triage-F-1.2]
 - README: rewritten for new users. It opens with the problem and a quick start, says each thing
   once instead of repeating this changelog, and corrects statements that were wrong: registry
   responses are retried for 429, 500, 502, 503 and 504, for example, not for every 5xx. The

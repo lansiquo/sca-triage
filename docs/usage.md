@@ -26,6 +26,7 @@ files. They don't need `node_modules`. `fix` changes the project: read
 | `--json` | `scan` | Prints the full result as JSON. |
 | `--markdown <file>` | `scan` | Also writes the findings table as Markdown. |
 | `--sbom <file>` | `scan` | Also writes a CycloneDX 1.5 SBOM of every installed copy. See [SBOM](#sbom). |
+| `--vex <file>` | `scan` | Also writes a CycloneDX 1.5 VEX file with the reachability of every finding. See [VEX](#vex). |
 | `--malicious-advisories <dir>` | `scan` | Lists installed copies that match the malicious-package advisories in this folder. See [Malicious packages](#malicious-packages). |
 | `--min-priority P1\|P2\|P3` | `plan`, `fix` | Covers only findings at this priority or higher. By default every priority is covered. |
 | `--allow-major` | `plan`, `fix` | Also applies major upgrades. Without it, `plan` and `fix` list them for you to review first. |
@@ -75,6 +76,30 @@ dependency with no version gets a `purl` without a version.
 
 The SBOM has no licence, hash or supplier fields. `--sbom` changes neither the exit code nor the
 other output. If the scan fails, it exits with code 2 and writes no SBOM.
+
+## VEX
+
+`scan --vex <file>` writes a CycloneDX 1.5 JSON VEX file built from the scan's findings. It has one
+`vulnerabilities` entry for each advisory of each finding, with the advisory ID as `id`, the
+advisory URL as `source.url` and one `affects[].ref` naming the copy it affects. The number of
+entries equals `summary.advisories` in the `--json` result. Each affected copy is a `components`
+entry with the same `bom-ref` and `purl` the [SBOM](#sbom) gives it, so two aliases of one package
+and version stay apart.
+
+| Reachability level | `analysis.state` | `analysis.justification` |
+|---|---|---|
+| any (`imported`, `named`, `via-imported`, `config-only`, `test-only`, `not-imported`) | `in_triage` | none |
+
+`analysis.detail` names the level and says the analysis is import-level, not a call graph. The
+level is evidence for triage, not proof that the vulnerable code can't run (see
+[Scope and limits](#scope-and-limits)), so no statement's `analysis.state` is `not_affected`,
+`exploitable` or `resolved`. Advisory IDs and URLs may contain those words; they are copied as
+given. An advisory URL that isn't a string is left out.
+
+`--vex` changes neither the exit code nor the other output, and it can be combined with `--sbom`.
+`--vex`, `--sbom` and `--markdown` must name different files. Equal paths, symbolic links in any
+path component and hard links to the same existing file are rejected with exit code 2 before
+any output is written. If the scan fails, it exits with code 2 and writes no VEX.
 
 ## Malicious packages
 
