@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { loadProject } from '../src/lockfile.js';
 import { triage } from '../src/triage.js';
 import { normalizeAdvisories } from '../src/advisories.js';
@@ -52,6 +53,98 @@ test('dependencies of workspace packages are traced like root dependencies', asy
     'P2 test-lib=test-lib@3.0.0 test-only', // only packages/app/test loads it
     'P2 qs=qs@5.0.0 not-imported',
   ]);
+});
+
+// Loads a project whose `folders` each declare x, and returns which of them count as
+// workspaces (the rest are local packages that `npm install --workspace` can't reach).
+function workspacesOf(patterns, folders) {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-triage-ws-'));
+  try {
+    const entries = { 'node_modules/x': { version: '1.0.0' } };
+    for (const folder of folders) {
+      const manifest = { name: 'w', version: '1.0.0', dependencies: { x: '1.0.0' } };
+      mkdirSync(join(dir, ...folder.split('/')), { recursive: true });
+      writeFileSync(join(dir, ...folder.split('/'), 'package.json'), JSON.stringify(manifest));
+      entries[folder] = manifest;
+    }
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', workspaces: patterns }));
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app', workspaces: patterns }, ...entries } }));
+    const start = performance.now();
+    const x = loadProject(dir).installs.find((i) => i.name === 'x');
+    return { workspaces: x.declaredBy.filter((d) => !d.local).map((d) => d.owner).sort(), ms: performance.now() - start };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('workspace patterns keep their meaning, and hostile ones cannot make the scan hang', (t) => {
+  // Compiled to a regular expression, "a*a*...a*b" backtracked: 16 copies of "a*" took 8 s,
+  // and each one more multiplied the time by about 15.
+  for (const [pattern, folder, expected] of [
+    ['a*'.repeat(16) + 'b', 'a'.repeat(32), []],
+    ['a*'.repeat(30) + 'b', 'a'.repeat(60), []],
+    ['a*'.repeat(30) + 'a', 'a'.repeat(60), ['a'.repeat(60)]],
+    ['a**'.repeat(30) + 'b', 'a'.repeat(60), []],
+    ['*a?*[a]**'.repeat(10) + 'b', 'a'.repeat(60), []],
+    ['**' + 'a*/'.repeat(10) + 'a*'.repeat(20) + 'b', 'a/'.repeat(10) + 'a'.repeat(40), []],
+    ['**a*' + 'a'.repeat(2000) + 'c', 'a'.repeat(100), []],
+    ['x' + '/'.repeat(8190) + 'x', 'x', []],
+  ]) {
+    const { workspaces, ms } = workspacesOf([pattern], [folder]);
+    assert.deepEqual(workspaces, expected, pattern.slice(0, 40));
+    assert.ok(ms < 1000, `${pattern.slice(0, 40)}... took ${Math.round(ms)} ms`);
+  }
+
+  // Matching takes up to about pattern length x folder length steps, so both are capped at 8192
+  // characters. Longer stops the scan with exit code 2 instead of stalling it.
+  const locked = (patterns, keys) => {
+    const dir = mkdtempSync(join(tmpdir(), 'sca-triage-ws-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', workspaces: patterns }));
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app' }, ...Object.fromEntries(keys.map((key) => [key, { version: '1.0.0' }])) } }));
+    return dir;
+  };
+  const pattern = /workspace pattern ".*"\.\.\. is \d+ characters long; the limit is 8192/;
+  const folder = /lockfile folder ".*"\.\.\. is \d+ characters long; the limit for folders matched against workspace patterns is 8192/;
+  const missing = /missing local package manifest/; // the folder was matched; it just isn't on disk
+  assert.deepEqual(workspacesOf(['packages/' + '*'.repeat(8183), '!' + 'x'.repeat(8191)], ['packages/a', 'lib']).workspaces, ['packages/a']);
+  const qa = (k) => '**' + 'a/*/'.repeat(k) + 'b'; // whole-folder wildcards: quadratic in the lengths
+  const qaKey = (k) => 'a/a/'.repeat(2 * k).slice(0, -1);
+  for (const [patterns, keys, expected] of [
+    [['packages/' + '*'.repeat(8184)], ['packages/a'], pattern],
+    [['packages/*', '!' + 'x'.repeat(8192)], ['packages/a'], pattern],
+    [['packages/*'], ['a'.repeat(8192)], missing],
+    [['packages/*'], ['a'.repeat(8193)], folder],
+    [[qa(16000)], [qaKey(16000)], pattern],
+    [[qa(2047)], [qaKey(16000)], folder],
+    [[qa(1024)], [qaKey(1024)], missing], // the slowest allowed input of this shape, about 60 ms
+  ]) {
+    const start = performance.now();
+    assert.throws(() => loadProject(locked(patterns, keys)), expected);
+    const ms = performance.now() - start;
+    assert.ok(ms < 1000, `${patterns[0].slice(0, 40)}... took ${Math.round(ms)} ms`);
+  }
+  const cli = fileURLToPath(new URL('../bin/sca-triage.js', import.meta.url));
+  for (const [dir, expected] of [[locked([qa(16000)], [qaKey(16000)]), pattern], [locked(['packages/*'], ['a'.repeat(8193)]), folder]]) {
+    const r = spawnSync(process.execPath, [cli, 'scan', dir], { encoding: 'utf8', env: { ...process.env, SCA_TRIAGE_REGISTRY: 'http://127.0.0.1:9' } });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, expected);
+  }
+
+  // "*" stays inside one folder name, "**" spans folders, "!" excludes, and every other
+  // character (".", "+", "?", "[") matches only itself.
+  for (const [patterns, folders, expected] of [
+    [['packages/*'], ['packages/a', 'packages/b/c', 'lib'], ['packages/a']],
+    [['packages/**', '!packages/b'], ['packages/a', 'packages/b', 'packages/c/d', 'lib'], ['packages/a', 'packages/c/d']],
+    [['./tools/*/', 'libs/a*'], ['tools/t1', 'tools/t1/deep', 'libs/alpha', 'libs/beta'], ['libs/alpha', 'tools/t1']],
+    [['p*k*g*s/*'], ['pkgs/a', 'packages/b', 'pkg/d'], ['packages/b', 'pkgs/a']],
+    [['a**b', 'x***'], ['ab', 'a/x/b', 'a/b/c', 'x', 'x/y/z'], ['a/x/b', 'ab', 'x', 'x/y/z']],
+    [['l[ab]', 'v1.0', 'c+', 'pkg?'], ['la', 'l[ab]', 'v1x0', 'v1.0', 'c+', 'cc', 'pkgs'], ['c+', 'l[ab]', 'v1.0']],
+    // npm counts this folder too; the old regular expression's "**" stopped at a line break.
+    ...(process.platform === 'win32' ? [] : [[['packages/**'], ['packages/a\nb'], ['packages/a\nb']]]),
+  ]) {
+    assert.deepEqual(workspacesOf(patterns, folders).workspaces, expected, JSON.stringify(patterns));
+  }
 });
 
 test('peer dependencies are part of the dependency graph', async () => {
@@ -105,6 +198,41 @@ test('a bundled copy records the package whose tarball ships it', () => {
     assert.deepEqual(at('node_modules/tool/node_modules/a/node_modules/b'), { name: 'tool', version: '1.0.0', path: 'node_modules/tool' });
     assert.equal(at('node_modules/own'), null);   // bundled by the project itself: npm install can change it
     assert.equal(at('node_modules/tool'), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a project with an npm-shrinkwrap.json is refused, since npm installs from it instead of package-lock.json', () => {
+  const lock = (x) => JSON.stringify({ lockfileVersion: 3, packages: {
+    '': { name: 'app', dependencies: { x: '^1.0.0' } },
+    'node_modules/x': { version: x, resolved: `https://registry.npmjs.org/x/-/x-${x}.tgz` },
+  } });
+  const refused = /npm-shrinkwrap\.json, which npm installs from instead of package-lock\.json/;
+  for (const [label, files, expected] of [
+    ['package-lock.json only', { 'package-lock.json': lock('1.0.1') }, '1.0.1'],
+    ['a clean package-lock.json and a vulnerable npm-shrinkwrap.json', { 'package-lock.json': lock('1.0.1'), 'npm-shrinkwrap.json': lock('1.0.0') }, refused],
+    ['identical files', { 'package-lock.json': lock('1.0.1'), 'npm-shrinkwrap.json': lock('1.0.1') }, refused],
+    ['npm-shrinkwrap.json only', { 'npm-shrinkwrap.json': lock('1.0.0') }, refused],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'sca-triage-shrinkwrap-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { x: '^1.0.0' } }));
+      for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+      if (expected instanceof RegExp) assert.throws(() => loadProject(dir), expected, label);
+      else assert.equal(loadProject(dir).installs.find((i) => i.name === 'x').version, expected, label);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // npm installs every workspace from the root npm-shrinkwrap.json too.
+  const dir = mkdtempSync(join(tmpdir(), 'sca-triage-shrinkwrap-'));
+  try {
+    cpSync(fixture('workspaces'), dir, { recursive: true });
+    assert.equal(loadProject(dir).workspaces.length, 2);
+    copyFileSync(join(dir, 'package-lock.json'), join(dir, 'npm-shrinkwrap.json'));
+    assert.throws(() => loadProject(dir), refused, 'workspace project');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

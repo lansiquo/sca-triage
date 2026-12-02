@@ -119,12 +119,16 @@ locked packages. One scan found 180 vulnerable packages and narrowed "fix now" t
 
 ## Limits and safety
 
-- **Import-level reachability.** "Imported" means your code loads the package, not that the
-  vulnerable function runs. Reachability only lowers priority; it never hides a finding.
+- **Import-level reachability.** "Imported" means your code loads the package, or has a
+  `require`/`import` of it, even in a comment or string; it does not mean the vulnerable function
+  runs. A file your code loads by path is read whatever its extension; files over 2 MB aren't.
+  Reachability only lowers priority; it never hides a finding.
 - **Tests are the safety net.** An upgrade is only as verified as the project's test suite. `fix`
   runs `npm test` with your permissions, and npm reads the project's `.npmrc`. Installs use
   `--ignore-scripts`, so no install scripts run.
-- **npm only.** The tool reads `package-lock.json` v2 or v3 (npm 7+).
+- **npm only.** The tool reads `package-lock.json` v2 or v3 (npm 7+). It stops with exit code 2
+  if there is an `npm-shrinkwrap.json`, because npm installs from that file instead.
+  So does a workspace pattern, or a lockfile folder matched against one, over 8192 characters.
 - **Results reflect the advisory database at scan time.** Zero findings is not a certification.
 
 [Scope and limits](docs/usage.md#scope-and-limits) has the full list, including registry retries

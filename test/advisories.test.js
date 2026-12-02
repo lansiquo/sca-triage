@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { normalizeAdvisories, registryUrl, severityRank, fetchJson, retryDelay } from '../src/advisories.js';
+import { normalizeAdvisories, registryUrl, severityRank, fetchJson, retryDelay, fetchAdvisories, fetchVersions } from '../src/advisories.js';
 
 test('rejects advisory responses that are not the documented shape', () => {
   // Severity decides the priority and the gate, so a missing or unknown one is an error too.
@@ -25,6 +25,69 @@ test('requires https for the registry, except on localhost', () => {
   assert.throws(() => registryUrl('https://user:pw@npm.example.com'), /credentials/);
 });
 
+// CI logs keep these messages, so they show the registry as scheme, host and port only.
+const canary = /SYNTHETIC(-|%2D)CANARY/i;
+const https = 'SCA_TRIAGE_REGISTRY must use https:// (plain http is allowed only for localhost): ';
+
+test('registry address errors never show credentials or anything after the host', () => {
+  for (const [value, message] of [
+    ['http://ci-user:SYNTHETIC-CANARY@mirror.invalid/npm', 'SCA_TRIAGE_REGISTRY must not contain credentials'],
+    ['http://ci%2Duser:SYNTHETIC%2DCANARY@mirror.invalid', 'SCA_TRIAGE_REGISTRY must not contain credentials'],
+    ['http://SYNTHETIC-CANARY@mirror.invalid', 'SCA_TRIAGE_REGISTRY must not contain credentials'],
+    ['http://:SYNTHETIC-CANARY@127.0.0.1:4873', 'SCA_TRIAGE_REGISTRY must not contain credentials'],
+    ['https://u:SYNTHETIC-CANARY@mirror.invalid:99999/npm', 'SCA_TRIAGE_REGISTRY is not a valid URL'],
+    ['http://mirror.invalid/npm/SYNTHETIC-CANARY', `${https}http://mirror.invalid/***`],
+    ['http://mirror.invalid/npm?token=SYNTHETIC-CANARY', `${https}http://mirror.invalid/***`],
+    ['http://mirror.invalid#SYNTHETIC-CANARY', `${https}http://mirror.invalid/***`],
+    ['http://[2001:db8::1]:8080/SYNTHETIC%2DCANARY', `${https}http://[2001:db8::1]:8080/***`],
+    ['file:///SYNTHETIC-CANARY', `${https}file:///***`],
+    ['http://Mirror.Invalid:80/npm/SYNTHETIC-CANARY', `${https}http://mirror.invalid/***`],
+    ['http://mirror.invalid/SYNTHETIC-CANARY/..', `${https}http://mirror.invalid`],
+    // An address that is only a scheme, host and port shows exactly as configured.
+    ['http://npm.example.com', `${https}http://npm.example.com`],
+    ['http://Npm.Example.com', `${https}http://Npm.Example.com`],
+    ['http://Npm.Example.com:80', `${https}http://Npm.Example.com:80`],
+    ['HTTP://npm.example.com:443', `${https}HTTP://npm.example.com:443`],
+  ]) {
+    assert.throws(() => registryUrl(value), (err) => err.message === message && !canary.test(err.message), value);
+  }
+});
+
+test('registry request errors never show anything after the host of SCA_TRIAGE_REGISTRY', async (t) => {
+  const saved = process.env.SCA_TRIAGE_REGISTRY;
+  t.after(() => { if (saved === undefined) delete process.env.SCA_TRIAGE_REGISTRY; else process.env.SCA_TRIAGE_REGISTRY = saved; });
+  const lookups = { POST: () => fetchAdvisories([{ name: 'x', version: '1.0.0' }]), GET: () => fetchVersions('x') };
+  const endpoints = { POST: '/-/npm/v1/security/advisories/bulk', GET: '/x' };
+  for (const [response, method, error] of [
+    [{ status: 404 }, 'POST', 'HTTP 404'], [{ status: 404 }, 'GET', 'HTTP 404'],
+    [{ status: 200, body: 'nope' }, 'POST', 'response is not JSON'], ['drop', 'GET', 'fetch failed (after 3 attempts)'],
+  ]) {
+    await withServer([response], async (url) => {
+      const origin = new URL(url).origin;
+      const values = [`${origin}/npm/SYNTHETIC-CANARY`, `${origin}/npm?token=SYNTHETIC-CANARY`, `${origin}/npm#SYNTHETIC-CANARY`, `${origin}/SYNTHETIC%2DCANARY/`, origin, origin.replace('http:', 'HTTP:')];
+      for (const value of response === 'drop' ? [values[0], origin] : values) { // drops wait for real retries
+        process.env.SCA_TRIAGE_REGISTRY = value;
+        const shown = canary.test(value) ? `${origin}/***` : value;
+        await assert.rejects(lookups[method](), (err) => err.message === `${method} ${shown}${endpoints[method]} -> ${error}` && !canary.test(err.message), value);
+      }
+    });
+  }
+  // An ordinary address shows exactly as configured, explicit default port and host case
+  // included. Ports 80 and 443 can't be served here, so fetch answers 404 itself.
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  const requested = [];
+  globalThis.fetch = async (url) => { requested.push(url); return new Response(null, { status: 404 }); };
+  const ordinary = ['http://127.0.0.1:80', 'http://[::1]:80', 'https://Npm.Example.com:443', 'HTTPS://Registry.Example.com'];
+  for (const value of ordinary) {
+    process.env.SCA_TRIAGE_REGISTRY = value;
+    for (const method of ['POST', 'GET']) {
+      await assert.rejects(lookups[method](), (err) => err.message === `${method} ${value}${endpoints[method]} -> HTTP 404`, value);
+    }
+  }
+  assert.deepEqual(requested, ordinary.flatMap((value) => [`${value}${endpoints.POST}`, `${value}${endpoints.GET}`]));
+});
+
 test('severity lookup ignores Object.prototype names', () => {
   assert.equal(severityRank('critical'), 4);
   assert.equal(severityRank('constructor'), 0);
@@ -43,7 +106,7 @@ async function withServer(responses, fn) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
-    return await fn(`http://127.0.0.1:${server.address().port}/x`, () => hits);
+    return await fn(`http://127.0.0.1:${server.address().port}`, () => hits);
   } finally {
     server.close();
   }
@@ -55,13 +118,13 @@ test('retries 429, 5xx and dropped connections, honouring Retry-After', async ()
   const waits = [];
   const wait = async (ms) => { waits.push(ms); };
   await withServer([{ status: 503 }, { status: 429, headers: { 'retry-after': '2' } }, ok], async (url, hits) => {
-    assert.deepEqual(await fetchJson(url, undefined, { wait }), { ok: true });
+    assert.deepEqual(await fetchJson(url, '/x', undefined, { wait }), { ok: true });
     assert.equal(hits(), 3);
   });
   assert.deepEqual(waits, [500, 2000]);
   waits.length = 0;
   await withServer(['drop', ok], async (url, hits) => {
-    assert.deepEqual(await fetchJson(url, undefined, { wait }), { ok: true });
+    assert.deepEqual(await fetchJson(url, '/x', undefined, { wait }), { ok: true });
     assert.equal(hits(), 2);
   });
   assert.deepEqual(waits, [500]);
@@ -70,17 +133,17 @@ test('retries 429, 5xx and dropped connections, honouring Retry-After', async ()
 test('gives up after 3 attempts and does not retry other 4xx errors', async () => {
   const wait = async () => {};
   await withServer([{ status: 502 }], async (url, hits) => {
-    await assert.rejects(fetchJson(url, { method: 'POST' }, { wait }), /POST .* -> HTTP 502 \(after 3 attempts\)/);
+    await assert.rejects(fetchJson(url, '/x', { method: 'POST' }, { wait }), /POST .* -> HTTP 502 \(after 3 attempts\)/);
     assert.equal(hits(), 3);
   });
   for (const status of [400, 404, 401]) {
     await withServer([{ status }], async (url, hits) => {
-      await assert.rejects(fetchJson(url, undefined, { wait }), new RegExp(`HTTP ${status}$`));
+      await assert.rejects(fetchJson(url, '/x', undefined, { wait }), new RegExp(`HTTP ${status}$`));
       assert.equal(hits(), 1);
     });
   }
   await withServer([{ status: 200, body: 'nope' }], async (url, hits) => {
-    await assert.rejects(fetchJson(url, undefined, { wait }), /not JSON/);
+    await assert.rejects(fetchJson(url, '/x', undefined, { wait }), /not JSON/);
     assert.equal(hits(), 1);
   });
 });

@@ -44,7 +44,9 @@ files. They don't need `node_modules`. `fix` changes the project: read
 
 Each finding gets a reachability level. Three count as loaded:
 
-- `imported`: your runtime code requires or imports it.
+- `imported`: your runtime code requires or imports it. A `require(`, `import(` or
+  `import ... from` of the package name, written as a string, counts even inside a comment or a
+  string.
 - `named`: a string in your runtime code is exactly the name of a direct production dependency, as
   Express needs to load a view engine (`app.set('view engine', 'ejs')`).
 - `via-imported`: an imported or named dependency pulls it in.
@@ -54,6 +56,12 @@ Each finding gets a reachability level. Three count as loaded:
 
 The check covers `require`, `import`, `export … from`, dynamic `import()` and `createRequire()`
 across JS, TS, JSX/TSX, Vue, Svelte and Astro sources. It follows workspaces and aliased packages.
+
+The scan also reads any file in the project that its code loads by a relative path, whatever its
+extension and even under the root `dist/` or `build/` folder (`require('./dist/entry.cjs')`,
+`require('./entry.txt')`), and extensionless files its `package.json` names as `main` or `bin`. A
+load that leads outside the project or into `node_modules` is not read. A file over 2 MB is not
+read, so a package only it loads can still rank below the gate.
 
 ## SBOM
 
@@ -164,9 +172,10 @@ and the contents of the evidence folder in full.
 
 ## Scope and limits
 
-- **Import-level reachability.** "Imported" means your code loads the package, not that the
-  vulnerable function runs. The tool doesn't see a package loaded by a name built at runtime, or
-  named only in a file that isn't scanned source (a JSON config, say). Reachability only lowers
+- **Import-level reachability.** "Imported" means your code loads the package, or has a
+  `require`/`import` of it, even in a comment or string; it does not mean the vulnerable function
+  runs. The tool doesn't see a package loaded by a name built at runtime, or named only in a file
+  that isn't scanned source (a JSON config, say) or is over 2 MB. Reachability only lowers
   priority; it never hides a finding.
 - **Tests are the safety net.** An upgrade is only as verified as the project's test suite. During
   `fix`, npm also reads the project's `.npmrc`. `fix` always uses the system `git`.
