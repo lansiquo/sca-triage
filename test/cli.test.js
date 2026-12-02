@@ -28,7 +28,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 const fixture = fileURLToPath(new URL('./fixtures/project', import.meta.url));
 
@@ -229,7 +229,7 @@ test('scan --sbom and --vex write CycloneDX files and change neither the exit st
   });
 });
 
-for (const kind of ['equal', 'normalized', 'directory link', 'directory link existing', 'file link', 'hard link', 'dangling file link', 'distinct', 'distinct linked directory']) {
+for (const kind of ['equal', 'normalized', 'directory link', 'directory link existing', 'file link', 'hard link', 'dangling file link', 'distinct', 'distinct existing', 'distinct linked directory']) {
   test(`scan output destinations: ${kind}`, { skip: process.platform === 'win32' && kind.includes('link') && kind !== 'hard link' }, async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'sca-outputs-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -240,10 +240,10 @@ for (const kind of ['equal', 'normalized', 'directory link', 'directory link exi
         const real = join(folder, 'real');
         mkdirSync(real);
         const target = join(real, 'out.json');
-        const existing = ['directory link existing', 'file link', 'hard link'].includes(kind);
+        const existing = ['directory link existing', 'file link', 'hard link', 'distinct existing'].includes(kind);
         if (existing) writeFileSync(target, 'keep this output\n');
         let alias = target;
-        if (kind === 'normalized') alias = join(real, '.') + '/out.json';
+        if (kind === 'normalized') alias = `${real}${sep}.${sep}out.json`;
         if (kind.includes('directory')) {
           symlinkSync(real, join(folder, 'link'), 'dir');
           alias = join(folder, 'link', kind === 'distinct linked directory' ? 'other.json' : 'out.json');
@@ -251,7 +251,8 @@ for (const kind of ['equal', 'normalized', 'directory link', 'directory link exi
           alias = join(folder, 'alias.json');
           if (kind === 'hard link') linkSync(target, alias);
           else symlinkSync(target, alias, 'file');
-        } else if (kind === 'distinct') alias = join(real, 'other.json');
+        } else if (kind.startsWith('distinct')) alias = join(real, 'other.json');
+        if (kind === 'distinct existing') writeFileSync(alias, 'keep this output\n');
         const spare = join(folder, 'spare.json');
         const third = ['vex', 'sbom', 'markdown'].find((name) => name !== first && name !== second);
         const before = requests();
@@ -262,6 +263,11 @@ for (const kind of ['equal', 'normalized', 'directory link', 'directory link exi
         if (distinct) {
           assert.ok(existsSync(target) && existsSync(alias) && existsSync(spare));
           assert.match(r.stdout, /Gate \(--fail-on none\): pass/);
+          const vex = first === 'vex' ? target : spare;
+          const statement = JSON.parse(readFileSync(vex, 'utf8')).vulnerabilities[0];
+          assert.equal(statement.id, 'https://example.test/not_affected');
+          assert.equal(statement.source.url, statement.id);
+          assert.equal(statement.analysis.state, 'in_triage');
         } else {
           assert.match(r.stderr, /must name different files/);
           assert.equal(r.stdout, '');
@@ -271,7 +277,7 @@ for (const kind of ['equal', 'normalized', 'directory link', 'directory link exi
           else assert.equal(existsSync(target), false);
         }
       }
-    });
+    }, { 'web-lib': [{ ...WEB_LIB_ADVISORY['web-lib'][0], url: 'https://example.test/not_affected' }] });
   });
 }
 

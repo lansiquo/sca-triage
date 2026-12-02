@@ -2,8 +2,8 @@
 // sca-triage: rank npm dependency vulnerabilities by whether your code loads them,
 // then apply the smallest safe upgrades and prove them with your tests.
 
-import { resolve, join } from 'node:path';
-import { writeFileSync, readFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
+import { resolve, join, dirname, basename } from 'node:path';
+import { writeFileSync, readFileSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, readlinkSync } from 'node:fs';
 import { triage, gateFails } from '../src/triage.js';
 import { planFixes, applyFixes, pinCommands, targetLabel } from '../src/fix.js';
 import { toCycloneDx, toVex } from '../src/cyclonedx.js';
@@ -70,12 +70,33 @@ function parseArgs(argv) {
 const VALID = new Set(['P1', 'P2', 'P3', 'none']);
 const packageVersion = () => JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
+function outputIdentity(file) {
+  const path = resolve(file);
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat) return { path: realpathSync(path), stat };
+  // A new output still has a real parent; a dangling file link names its future target.
+  const parent = realpathSync(dirname(path));
+  const entry = join(parent, basename(path));
+  if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    return outputIdentity(resolve(parent, readlinkSync(entry)));
+  }
+  return { path: entry };
+}
+
 async function scan(dir, opts) {
   const failOn = opts['fail-on'] || 'P1';
   if (!VALID.has(failOn)) throw new Error(`--fail-on must be one of ${[...VALID].join(', ')}`);
   // One file can't hold two outputs: the second write would silently replace the first.
-  for (const other of ['sbom', 'markdown']) {
-    if (opts.vex && opts[other] && resolve(opts.vex) === resolve(opts[other])) throw new Error(`--vex and --${other} must name different files`);
+  const outputs = ['vex', 'sbom', 'markdown'].filter((name) => opts[name]);
+  const identities = outputs.length > 1 ? outputs.map((name) => outputIdentity(opts[name])) : [];
+  for (let i = 0; i < identities.length; i++) {
+    for (let j = i + 1; j < identities.length; j++) {
+      const a = identities[i];
+      const b = identities[j];
+      if (a.path === b.path || (a.stat && b.stat && a.stat.dev === b.stat.dev && a.stat.ino === b.stat.ino)) {
+        throw new Error(`--${outputs[i]} and --${outputs[j]} must name different files`);
+      }
+    }
   }
   // Read before the registry is asked anything: a bad advisory folder stops the scan first.
   const malicious = opts['malicious-advisories'] ? loadMaliciousAdvisories(resolve(opts['malicious-advisories'])) : null;

@@ -84,12 +84,14 @@ and version stay apart.
 
 `analysis.detail` names the level and says the analysis is import-level, not a call graph. The
 level is evidence for triage, not proof that the vulnerable code can't run (see
-[Scope and limits](#scope-and-limits)), so the file never says `not_affected`, `exploitable` or
-`resolved`. An advisory URL that isn't a string is left out.
+[Scope and limits](#scope-and-limits)), so no statement's `analysis.state` is `not_affected`,
+`exploitable` or `resolved`. Advisory IDs and URLs may contain those words; they are copied as
+given. An advisory URL that isn't a string is left out.
 
 `--vex` changes neither the exit code nor the other output, and it can be combined with `--sbom`.
-It must name a different file from `--sbom` and `--markdown` (exit code 2). If the scan fails, it
-exits with code 2 and writes no VEX.
+`--vex`, `--sbom` and `--markdown` must name different files. Equal paths, symbolic links in any
+path component and hard links to the same existing file are rejected with exit code 2 before
+any output is written. If the scan fails, it exits with code 2 and writes no VEX.
 
 ## Malicious packages
 

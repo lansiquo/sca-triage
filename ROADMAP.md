@@ -33,7 +33,8 @@ deployment, workflow, hosting, release or trust-boundary change.
   (`docs/usage.md:26-28`). The JSON result carries the installed inventory (`src/triage.js:213`).
 - `scan --sbom <file>` writes a CycloneDX 1.5 SBOM built from the lockfile, without running npm
   (`docs/usage.md:60-61`). `fix` writes its own SBOM inside its evidence folder, by running
-  `npm sbom` (`src/fix.js:460`). `scan` writes no VEX.
+  `npm sbom` (`src/fix.js:460`). `scan --vex` writes a CycloneDX 1.5 VEX file whose statements
+  are all `in_triage`.
 - `scan --malicious-advisories <dir>` lists the installed copies that match OSV malicious-package
   advisories in a local folder and downloads nothing (`docs/usage.md:73-75`). A match does not
   change the exit code (`docs/usage.md:85-87`).

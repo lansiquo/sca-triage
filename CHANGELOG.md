@@ -20,8 +20,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to the copy's component, which has the `bom-ref` and `purl` the SBOM gives it. Every entry has
   `analysis.state` `in_triage` and no justification, at every reachability level, and
   `analysis.detail` names the level and says the analysis is import-level, not a call graph: the
-  file never says `not_affected`. The exit code and the other output don't change, `--vex` works
-  with `--sbom` but not on the same file, and a failed scan exits with code 2 and writes no VEX.
+  `analysis.state` is never `not_affected`. Advisory IDs and URLs are copied as given and may
+  contain that text. The exit code and the other output don't change. `--vex`, `--sbom` and
+  `--markdown` must name different files: equal paths, symbolic links in any path component and
+  hard links to the same existing file exit 2 before any output is written. A failed scan exits
+  with code 2 and writes no VEX.
   `plan` and `fix` reject the option. [F-1.2]
 - **Malicious-package flag from local OSV advisories (`--malicious-advisories <dir>`).** `scan`
   reads the OSV files in a folder you supply, with no download, and lists every installed copy
@@ -49,6 +52,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command that moves `v1` by hand. [W-sca-triage-11]
 
 ### Fixed
+- `scan` now rejects output options that name the same file through a symbolic or hard link,
+  before writing any output. For example, `--sbom real/out.json --vex link/out.json` exits 2
+  when `link` points to `real`, preserving any existing file. [W-sca-triage-F-1.2]
 - README: rewritten for new users. It opens with the problem and a quick start, says each thing
   once instead of repeating this changelog, and corrects statements that were wrong: registry
   responses are retried for 429, 500, 502, 503 and 504, for example, not for every 5xx. The
