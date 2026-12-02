@@ -265,8 +265,8 @@ for (const kind of ['equal', 'normalized', 'directory link', 'directory link exi
           assert.match(r.stdout, /Gate \(--fail-on none\): pass/);
           const vex = first === 'vex' ? target : spare;
           const statement = JSON.parse(readFileSync(vex, 'utf8')).vulnerabilities[0];
-          assert.equal(statement.id, 'https://example.test/not_affected');
-          assert.equal(statement.source.url, statement.id);
+          assert.equal(statement.id, 'not_affected');
+          assert.equal(statement.source.url, 'https://example.test/not_affected');
           assert.equal(statement.analysis.state, 'in_triage');
         } else {
           assert.match(r.stderr, /must name different files/);
