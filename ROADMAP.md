@@ -66,7 +66,7 @@ matching first.
 Steps 2 and 3 come before any `not_affected` statement: accepted risks, fuller SBOM content and a
 pull-request gate make the gate usable day to day, and a statement stronger than `in_triage` waits
 in Step 8. The licence inventory moves from Step 4 to Step 3 (F-3.4 replaces F-4.1), and Step 6
-gains F-6.3, a comparison of npm's own install controls with a custom check. Steps 2 and later
+gains F-6.3, a scope review for the install-time check (F-6.2). Steps 2 and later
 change what the gate fails on, add lockfile formats or add network sources; most of their items
 wait for an owner decision.
 
@@ -191,7 +191,8 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Acceptance:
   - A record whose OSV `withdrawn` field is a timestamp is never a match, shown with a fixture
     record for a package the fixture lockfile installs; the scan warns with the number of
-    withdrawn records it skipped. A `withdrawn` value that is not a timestamp string exits 2.
+    withdrawn records it skipped. A `withdrawn` value that is not a timestamp string counts as
+    not withdrawn: the record still matches, with a warning, and the exit status is unchanged.
   - With `--malicious-advisories`, the `--json` result has a `maliciousData` object giving the
     number of files read, of npm `MAL-` records used and of withdrawn records skipped, and the
     newest `modified` timestamp among the records used. The console and Markdown output state the
@@ -262,7 +263,7 @@ Goal: Malicious-package data stays current without manual files, and a known-mal
 |---|---|---|---|---|---|
 | F-6.1 | Fetch malicious-package advisories from a network source | M | planned | Needs owner | With a local test server standing in for the source, `scan` flags the F-1.3 fixture matches; a failed or malformed response exits 2, never "no matches"; `ARCHITECTURE.md` lists the new network call. |
 | F-6.2 | Install-time check that refuses a known-malicious package | L | planned | Needs owner | With fixtures, the check exits non-zero before any package code or install script runs when a requested package matches, and exits 2 when the advisory data cannot be read. |
-| F-6.3 | Compare npm's own install controls with a custom install-time check | M | planned | Needs owner | Written when the owner decision is recorded. |
+| F-6.3 | Scope review for the install-time check (F-6.2) | M | planned | Needs owner | Written when the owner decision is recorded. |
 
 ## Step 7: Python projects
 
