@@ -50,8 +50,8 @@ deployment, workflow, hosting, release or trust-boundary change.
 
 Step 1 is the current step. Its items add evidence that `scan` can derive from data it holds.
 F-1.1 and F-1.3 are done: the lockfile inventory becomes a CycloneDX SBOM, and a local folder of
-malicious-package advisories is matched against the lockfile. F-1.2 is next: the reachability
-levels become CycloneDX VEX statements. It is marked `Needs owner`, and that decision is made.
+malicious-package advisories is matched against the lockfile. F-1.2 is done: the reachability
+levels become CycloneDX VEX statements, every one `in_triage`.
 F-1.4 follows F-1.2, is marked `Needs owner` and waits for its own decision. No Step 1 item changes
 an exit code, what the gate fails on, the network calls the tool makes, or its dependencies, and
 each is tested offline with fixtures.
@@ -96,7 +96,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 
 ### F-1.2 CycloneDX VEX from reachability verdicts
 
-- Status: planned
+- Status: done
 - Owner: Needs owner (decided)
 - Why: every finding already carries a reachability level (`src/triage.js:158`), but `scan` has no
   standard machine-readable way to pass that evidence to tools that read VEX. Import analysis has
