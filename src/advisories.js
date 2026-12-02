@@ -19,14 +19,24 @@ export function registryUrl(value = process.env.SCA_TRIAGE_REGISTRY) {
   try {
     url = new URL(raw);
   } catch {
-    throw new Error(`SCA_TRIAGE_REGISTRY is not a valid URL: ${raw}`);
-  }
-  const local = LOCAL_HOSTS.has(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
-    throw new Error(`SCA_TRIAGE_REGISTRY must use https:// (plain http is allowed only for localhost): ${raw}`);
+    throw new Error('SCA_TRIAGE_REGISTRY is not a valid URL');
   }
   if (url.username || url.password) throw new Error('SCA_TRIAGE_REGISTRY must not contain credentials');
+  const local = LOCAL_HOSTS.has(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+    throw new Error(`SCA_TRIAGE_REGISTRY must use https:// (plain http is allowed only for localhost): ${registryLabel(raw, url)}`);
+  }
   return raw;
+}
+
+// How messages show the registry, since CI logs keep them. An address that is only a scheme,
+// host and port shows as configured. Otherwise credentials, path, query or fragment may hold
+// a token, so it shows as scheme, host and port, plus "/***" when any of those is set. The
+// raw text is checked too, since parsing drops some of it (tabs, "/x/.." path segments).
+function registryLabel(raw, url = new URL(raw)) {
+  const hidden = url.username || url.password || !['', '/'].includes(url.pathname) || url.search || url.hash;
+  if (!hidden && /^[a-z][a-z\d+.-]*:(\/\/)?[^/\\?#@\t\n\r]*$/i.test(raw)) return raw;
+  return `${url.protocol}//${url.host}${hidden ? '/***' : ''}`;
 }
 
 const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
@@ -43,10 +53,12 @@ export function retryDelay(attempt, retryAfter) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Up to 3 attempts, each with a 30s timeout. Network errors, timeouts, 429 and 5xx gateway
-// errors are retried; other HTTP errors and bad JSON fail at once.
-export async function fetchJson(url, init, { attempts = 3, wait = sleep } = {}) {
-  const what = `${init?.method || 'GET'} ${url}`;
+// Requests `path` below the `registry` address. Up to 3 attempts, each with a 30s timeout.
+// Network errors, timeouts, 429 and 5xx gateway errors are retried; other HTTP errors and
+// bad JSON fail at once.
+export async function fetchJson(registry, path, init, { attempts = 3, wait = sleep } = {}) {
+  const url = `${registry}${path}`;
+  const what = `${init?.method || 'GET'} ${registryLabel(registry)}${path}`;
   for (let attempt = 0; ; attempt += 1) {
     const last = attempt + 1 >= attempts;
     let res;
@@ -89,7 +101,7 @@ export async function fetchAdvisories(installs) {
   }
   if (!query.size) return Object.create(null);
   const body = Object.fromEntries([...query].map(([n, v]) => [n, [...v]]));
-  const raw = await fetchJson(`${registryUrl()}/-/npm/v1/security/advisories/bulk`, {
+  const raw = await fetchJson(registryUrl(), '/-/npm/v1/security/advisories/bulk', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
@@ -128,7 +140,7 @@ export function normalizeAdvisories(raw) {
 // All published versions of a package (abbreviated metadata keeps this small).
 export async function fetchVersions(name) {
   const encoded = name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
-  const doc = await fetchJson(`${registryUrl()}/${encoded}`, {
+  const doc = await fetchJson(registryUrl(), `/${encoded}`, {
     headers: { accept: 'application/vnd.npm.install-v1+json' },
   });
   if (!isPlainObject(doc) || !isPlainObject(doc.versions)) {
