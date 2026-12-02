@@ -26,7 +26,7 @@ test('--version prints the package version', () => {
 // plan / fix --dry-run against a local fake registry: they must print the plan and change nothing.
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -228,6 +228,52 @@ test('scan --sbom and --vex write CycloneDX files and change neither the exit st
     assert.deepEqual(statuses, [1, 1, 0, 1, 1, 0, 1, 1, 0]);
   });
 });
+
+for (const kind of ['equal', 'normalized', 'directory link', 'directory link existing', 'file link', 'hard link', 'dangling file link', 'distinct', 'distinct linked directory']) {
+  test(`scan output destinations: ${kind}`, { skip: process.platform === 'win32' && kind.includes('link') && kind !== 'hard link' }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'sca-outputs-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    await withRegistry(async (url, requests) => {
+      for (const [first, second] of [['vex', 'sbom'], ['vex', 'markdown'], ['sbom', 'markdown']]) {
+        const folder = join(dir, `${first}-${second}`);
+        mkdirSync(folder);
+        const real = join(folder, 'real');
+        mkdirSync(real);
+        const target = join(real, 'out.json');
+        const existing = ['directory link existing', 'file link', 'hard link'].includes(kind);
+        if (existing) writeFileSync(target, 'keep this output\n');
+        let alias = target;
+        if (kind === 'normalized') alias = join(real, '.') + '/out.json';
+        if (kind.includes('directory')) {
+          symlinkSync(real, join(folder, 'link'), 'dir');
+          alias = join(folder, 'link', kind === 'distinct linked directory' ? 'other.json' : 'out.json');
+        } else if (['file link', 'dangling file link', 'hard link'].includes(kind)) {
+          alias = join(folder, 'alias.json');
+          if (kind === 'hard link') linkSync(target, alias);
+          else symlinkSync(target, alias, 'file');
+        } else if (kind === 'distinct') alias = join(real, 'other.json');
+        const spare = join(folder, 'spare.json');
+        const third = ['vex', 'sbom', 'markdown'].find((name) => name !== first && name !== second);
+        const before = requests();
+        const r = await runAsync(['scan', fixture, '--fail-on', 'none', `--${third}`, spare,
+          `--${first}`, target, `--${second}`, alias], { SCA_TRIAGE_REGISTRY: url });
+        const distinct = kind.startsWith('distinct');
+        assert.equal(r.status, distinct ? 0 : 2, `${first}/${second}: ${r.stderr}`);
+        if (distinct) {
+          assert.ok(existsSync(target) && existsSync(alias) && existsSync(spare));
+          assert.match(r.stdout, /Gate \(--fail-on none\): pass/);
+        } else {
+          assert.match(r.stderr, /must name different files/);
+          assert.equal(r.stdout, '');
+          assert.equal(requests(), before, 'collision stops before the scan');
+          assert.equal(existsSync(spare), false, 'no other output is written');
+          if (existing) assert.equal(readFileSync(target, 'utf8'), 'keep this output\n');
+          else assert.equal(existsSync(target), false);
+        }
+      }
+    });
+  });
+}
 
 // A scan that fails writes no SBOM or VEX: a missing file can't be mistaken for a clean one.
 test('scan exits 2 and writes no SBOM or VEX when the scan fails', async (t) => {
