@@ -20,39 +20,45 @@ deployment, workflow, hosting, release or trust-boundary change.
 - The version on the default branch is 1.3.0 (`package.json:3`), the latest GitHub release is
   `v1.3.0`, and 1.3.0 is on npm (`README.md:16-18`). A 1.3.1 security release
   is pending.
-- Commands: `scan`, `plan` and `fix` (`bin/sca-triage.js:12-14`). The GitHub Action runs `scan`
+- Commands: `scan`, `plan` and `fix` (`bin/sca-triage.js:14-17`). The GitHub Action runs `scan`
   only, with two inputs, `path` and `fail-on` (`action.yml:6-12`).
-- Input: npm projects with `package-lock.json` v2 or v3 only (`README.md:126`).
+- Input: npm projects with `package-lock.json` v2 or v3 only (`README.md:127`).
 - Advisory data: the GitHub Advisory Database through the npm registry's bulk advisory endpoint
   (`src/advisories.js:1-3`). This is the only network source `scan` and `plan` use
-  (`ARCHITECTURE.md:52`).
+  (`ARCHITECTURE.md:54`).
 - Reachability is import-level, with six levels; `imported`, `named` and `via-imported` count as
-  loaded (`docs/usage.md:43-51`). It only lowers priority and never hides a finding
-  (`README.md:121-122`).
-- `scan` output: a console table, `--json` and `--markdown <file>` (`docs/usage.md:26-27`). The
-  JSON result already carries the installed inventory (`src/triage.js:213`).
-- A CycloneDX SBOM is written only inside the `fix` evidence folder, by running `npm sbom`
-  (`src/fix.js:460`). `scan` writes no SBOM and no VEX.
-- Exit codes: 0, 1 and 2, with 2 for usage, input and registry errors (`README.md:105-109`). A
-  registry error or malformed response never becomes "no advisories" (`ARCHITECTURE.md:97`).
+  loaded (`docs/usage.md:45-53`). It only lowers priority and never hides a finding
+  (`README.md:122-123`).
+- `scan` output: a console table, `--json`, `--markdown <file>` and `--sbom <file>`
+  (`docs/usage.md:26-28`). The JSON result carries the installed inventory (`src/triage.js:213`).
+- `scan --sbom <file>` writes a CycloneDX 1.5 SBOM built from the lockfile, without running npm
+  (`docs/usage.md:60-61`). `fix` writes its own SBOM inside its evidence folder, by running
+  `npm sbom` (`src/fix.js:460`). `scan` writes no VEX.
+- `scan --malicious-advisories <dir>` lists the installed copies that match OSV malicious-package
+  advisories in a local folder and downloads nothing (`docs/usage.md:73-75`). A match does not
+  change the exit code (`docs/usage.md:85-87`).
+- Exit codes: 0, 1 and 2, with 2 for usage, input and registry errors (`README.md:106-110`). A
+  registry error or malformed response never becomes "no advisories" (`ARCHITECTURE.md:99`).
 - The tool has no dependencies of its own (`README.md:9`; `package.json` has no `dependencies`
   field) and needs Node.js 20 or newer (`package.json:27`).
 - A publish workflow publishes versions after 1.3.0 to npm with provenance
   (`CONTRIBUTING.md:40-45`).
 - Out of scope today: other package managers, call-graph reachability, and vulnerabilities missing
-  from the GitHub Advisory Database (`ARCHITECTURE.md:114-117`).
+  from the GitHub Advisory Database (`ARCHITECTURE.md:114-119`).
 
 ## Where to start
 
-Start with Step 1. Its three items add evidence that `scan` can already derive from data it holds:
-the lockfile inventory becomes a CycloneDX SBOM, the reachability levels become CycloneDX VEX
-statements, and a local file of malicious-package advisories is matched against the lockfile. None
-changes an exit code, what the gate fails on, the network calls the tool makes, or its
-dependencies, and each is tested offline with fixtures. F-1.1 and F-1.3 need no owner decision.
-F-1.2 is marked `Needs owner`; F-1.3 does not wait for it.
+Step 1 is the current step. Its items add evidence that `scan` can derive from data it holds.
+F-1.1 and F-1.3 are done: the lockfile inventory becomes a CycloneDX SBOM, and a local folder of
+malicious-package advisories is matched against the lockfile. F-1.2 is next: the reachability
+levels become CycloneDX VEX statements. It is marked `Needs owner`, and that decision is made.
+F-1.4 follows F-1.2, is marked `Needs owner` and waits for its own decision. No Step 1 item changes
+an exit code, what the gate fails on, the network calls the tool makes, or its dependencies, and
+each is tested offline with fixtures.
 
-Inside Step 1 the SBOM comes first because the VEX file refers to components by the identifiers
-the SBOM gives them, and the malicious-package flag reuses the same inventory. Steps 2 and later
+Inside Step 1 the SBOM came first because the VEX file refers to components by the identifiers
+the SBOM gives them, and the malicious-package flag reuses the same inventory. F-1.4 comes last
+because it changes statements that F-1.2 writes. Steps 2 and later
 change what the gate fails on, add lockfile formats or add network sources; most of their items
 wait for an owner decision.
 
@@ -91,7 +97,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 ### F-1.2 CycloneDX VEX from reachability verdicts
 
 - Status: planned
-- Owner: Needs owner
+- Owner: Needs owner (decided)
 - Why: every finding already carries a reachability level (`src/triage.js:158`), but `scan` has no
   standard machine-readable way to pass that evidence to tools that read VEX. Import analysis has
   documented limits (`docs/usage.md:130-133`), so a level is evidence for triage, not proof that
@@ -152,6 +158,52 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Touches: `bin/sca-triage.js`, a new `src/malicious.js`, `src/report.js`,
   `test/malicious.test.js`, `test/fixtures/malicious/`, `test/cli.test.js`, `docs/usage.md`,
   `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CHANGELOG.md`
+- Size: M
+
+### F-1.4 `not_affected` VEX statements for findings proved unreachable
+
+- Status: planned
+- Owner: Needs owner
+- Why: F-1.2 gives every finding `analysis.state` `in_triage`, because a reachability level is
+  evidence for triage, not proof (`docs/usage.md:167-170`). A copy that no scanned file loads gets
+  the level `not-imported` (`src/reachability.js:577-579`), the strongest evidence the scan holds,
+  but a tool that reads VEX sets a vulnerability aside only on a `not_affected` statement, so that
+  evidence does not reach it. A `not_affected` statement is a security claim other tools act on,
+  so it is limited to the cases the scan can prove.
+- Acceptance:
+  - `sca-triage scan <dir> --vex <file> --vex-not-affected` writes the F-1.2 document, except that
+    a finding gets `analysis.state` `not_affected` and `analysis.justification`
+    `code_not_reachable` (the CycloneDX 1.5 value for the VEX justification
+    `vulnerable_code_not_in_execute_path`) when the scan proves it unreachable.
+  - "Proves unreachable" means all three hold: the finding's level is `not-imported`; the scan
+    skipped no source file (the `skipped` list of `findImports`, `src/reachability.js:514-515`,
+    is empty); and no scanned source file has a `require()`, `import()` or `createRequire()` load
+    whose package name is not a string literal.
+  - A finding at any other level (`imported`, `named`, `via-imported`, `config-only`, `test-only`)
+    stays `in_triage` with no `analysis.justification`, shown by a test for each level.
+  - With a fixture in which a source file is skipped for its size, and with a fixture in which a
+    source file loads a package by a name built at runtime, every statement is `in_triage`, shown
+    by a test for each.
+  - A test fails if any statement has a justification other than `code_not_reachable`, or has
+    `not_affected` without it.
+  - Every `not_affected` statement's `analysis.detail` states the level, that the analysis is
+    import-level, not a call graph, and that a package named only in a file that is not scanned
+    source is not seen (`docs/usage.md:167-170`).
+  - Without `--vex-not-affected`, every statement is `in_triage`, as F-1.2 requires, shown by a
+    test that runs the same fixture with and without the option.
+  - No finding is omitted: the number of distinct finding-and-advisory pairs in the VEX file equals
+    the `summary.advisories` count of the same scan.
+  - The exit status, console output and `--json` output of `scan` are the same with and without
+    the option; `--vex-not-affected` without `--vex` exits 2, and `plan --vex-not-affected`
+    exits 2.
+  - `docs/usage.md` states the three conditions and the limit that remains, `npm test` passes
+    offline, and `package.json` still has no `dependencies` field.
+- Out of scope: `not_affected` for `config-only` or `test-only` findings; any other justification;
+  `exploitable` or `resolved` statements; call-graph analysis; making the option the default; any
+  change to ranking or to what the gate fails on; reading VEX as input; OpenVEX or CSAF formats.
+- Touches: `bin/sca-triage.js`, `src/cyclonedx.js`, `src/reachability.js`, `src/triage.js`,
+  `test/cyclonedx.test.js`, `test/reachability.test.js`, `test/cli.test.js`, a new fixture under
+  `test/fixtures/`, `docs/usage.md`, `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `CHANGELOG.md`
 - Size: M
 
 ## Step 2: A gate teams can keep switched on
