@@ -8,7 +8,7 @@
 
 `npm audit` lists everything. sca-triage ranks it:
 
-- **Reachability first.** Packages your code loads rank above the rest.
+- **Reachability first.** Packages your code loads rank higher.
 - **Smallest safe upgrade.** `fix` picks the least change that clears each advisory.
 - **Proven by your tests.** It runs `npm test` before and after, and saves an evidence report.
 
