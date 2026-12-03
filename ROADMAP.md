@@ -50,20 +50,22 @@ deployment, workflow, hosting, release or trust-boundary change.
 ## Where to start
 
 Step 1 is the current step. Its items add evidence that `scan` can derive from data it holds.
-F-1.1 and F-1.3 are done: the lockfile inventory becomes a CycloneDX SBOM, and a local folder of
-malicious-package advisories is matched against the lockfile. F-1.2 is next: the reachability
-levels become CycloneDX VEX statements. It is marked `Needs owner`, and that decision is made.
-F-1.5 follows F-1.2: a withdrawn advisory stops matching, and the output states what advisory
-data was checked. F-1.4 is dropped from Step 1: its work moves to Step 8 as F-8.2, is still marked
-`Needs owner` and still waits for its own decision. No Step 1 item changes
-an exit code, what the gate fails on, the network calls the tool makes, or its dependencies, and
-each is tested offline with fixtures.
+F-1.1, F-1.2 and F-1.3 are done: the lockfile inventory becomes a CycloneDX SBOM, the reachability
+levels become CycloneDX VEX statements, and a local folder of malicious-package advisories is
+matched against the lockfile. F-1.4 is dropped from Step 1: its work moves to Step 8 as F-8.2, is
+still marked `Needs owner` and still waits for its own decision.
 
-F-1.6 and F-1.7 are built next, before F-1.5 and before any other new feature: seeded
-generated-input tests for every reader of untrusted input (the lockfile and manifest, source
-files, registry responses, malicious-package advisory files, and version strings), then the
-property that no generated change to an input turns a failing scan into a pass. Both are marked
-`Needs owner`, and that decision is recorded. They add tests, not features, and no dependency.
+F-1.6 is the next piece of work, ahead of every new feature: seeded generated-input tests showing
+that the readers of untrusted input that `scan` and `plan` use never crash or hang. Those readers
+are the command line, the registry address, the project's manifests and lockfile, source files,
+registry responses and their retry header, malicious-package advisory files, and version strings.
+The reads `fix` makes on its own are left out, and F-1.6 says why. F-1.7 follows F-1.6: the
+property that no generated change to an input, or to the command line that sets the gate level,
+turns a failing scan into a pass. F-1.5 follows F-1.7: a withdrawn advisory stops matching, and
+the output states what advisory data was checked. F-1.6 and F-1.7 are marked `Needs owner`, and
+that decision is recorded. They add tests, not features, and no dependency. No Step 1 item
+changes an exit code, what the gate fails on, the network calls the tool makes, or its
+dependencies, and each is tested offline with fixtures.
 
 Inside Step 1 the SBOM came first because the VEX file refers to components by the identifiers
 the SBOM gives them, and the malicious-package flag reuses the same inventory. F-1.5 comes before
@@ -219,48 +221,78 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
   `ARCHITECTURE.md`, `CHANGELOG.md`
 - Size: M
 
-### F-1.6 Seeded generated-input tests: no reader of untrusted input crashes or hangs
+### F-1.6 Seeded generated-input tests: the readers `scan` and `plan` use never crash or hang
 
 - Status: planned
 - Owner: Needs owner (decided)
 - Why: `SECURITY.md:5` says the scanned project and registry responses are untrusted, and every
-  error is meant to end in exit code 2 (`bin/sca-triage.js:209-216`, `README.md:106-110`). The
-  tests for the code that reads this input (`test/lockfile.test.js`, `test/reachability.test.js`,
-  `test/advisories.test.js`, `test/malicious.test.js`, `test/semver.test.js`) use hand-written
-  cases only: no test generates input.
+  error is meant to end in exit code 2 (`bin/sca-triage.js:209-216`, `README.md:106-110`). Some
+  tests for the code that reads this input already build their inputs in code
+  (`test/malicious.test.js:137` builds 50,000 version strings; `test/reachability.test.js:193-209`
+  builds source files from repeated text). None uses a seeded random generator, and none checks
+  the two properties below across generated classes of input.
 - Acceptance:
   - A test helper in this repository provides a seeded pseudo-random generator, used by tests that
     `node:test` runs through `npm test`. The default seed is a constant, so two runs generate the
     same cases; an environment variable named in `CONTRIBUTING.md` overrides it. Every failing
     assertion's message gives the seed and the case number, and a test shows that the same seed
     produces the same cases.
-  - Generated cases cover every reader of untrusted input: `package.json` and
-    `package-lock.json` (`loadProject`, `src/lockfile.js:168`); source files (`findImports`,
-    `src/reachability.js:498`); the registry's advisory and version responses
-    (`normalizeAdvisories`, `src/advisories.js:114`; `fetchVersions`, `src/advisories.js:141`);
-    malicious-package advisory files (`loadMaliciousAdvisories`, `src/malicious.js:117`); and
-    version and range strings (`parse`, `src/semver.js:7`; `satisfies`, `src/semver.js:75`).
+  - Generated cases cover each of these readers, which are the readers of untrusted input that
+    `scan` and `plan` use:
+    - command-line arguments (`parseArgs`, `bin/sca-triage.js:50`; the `--fail-on` check,
+      `bin/sca-triage.js:87-88`);
+    - the registry address in `SCA_TRIAGE_REGISTRY` (`registryUrl`, `src/advisories.js:16`);
+    - `package.json`, `package-lock.json` and the manifests of workspaces and local packages
+      (`loadProject`, `src/lockfile.js:168`, `src/lockfile.js:224-226`);
+    - source files (`findImports`, `src/reachability.js:498`) and the `package.json` files the
+      source walk reads for `main` and `bin` entries (`packageEntries`,
+      `src/reachability.js:480`);
+    - the registry's response status and body (`fetchJson`, `src/advisories.js:59`), its
+      `Retry-After` header (`retryDelay`, `src/advisories.js:48`), and the advisory and version
+      documents (`normalizeAdvisories`, `src/advisories.js:114`; `fetchVersions`,
+      `src/advisories.js:141`);
+    - malicious-package advisory files (`loadMaliciousAdvisories`, `src/malicious.js:117`);
+    - version and range strings (`parse`, `src/semver.js:7`; `satisfies`, `src/semver.js:75`).
   - Each reader gets at least 200 generated cases per run from each of five classes: malformed
-    (truncated or invalid text, missing fields); wrong-type (a value of another JSON type where
-    one type is expected); oversize (up to 4 MB, and one byte over each documented limit:
-    `src/reachability.js:14`, `src/malicious.js:13`); deeply nested; and lookalike (a name, key or
-    string that differs from a valid one only by case, an invisible character or a visually
-    similar character).
+    (truncated or invalid text, missing fields or values); wrong-type (a value of another type
+    where one type is expected); oversize (up to 4 MB, and one byte over each documented limit:
+    `src/reachability.js:14`, `src/malicious.js:13`); deeply nested; and lookalike (a name, key,
+    option or string that differs from a valid one only by case, an invisible character or a
+    visually similar character). The deeply nested class applies only to the readers of JSON
+    text and of source files. A test fails when a reader in the list above has no cases, or has
+    none from a class that applies to it.
   - Never crash: for every case the reader returns a value or throws an `Error` with a message,
     and never overflows the stack or runs out of memory. For at least 20 cases per reader and
     class, `scan` run as a child process on the case (registry responses served by a local test
     server) exits with 0, 1 or 2, is not ended by a signal, and prints no stack trace.
+  - Command-line cases are generated argument lists run as a child process, each held to the
+    same three checks. The command is `scan` or `plan`, never `fix`, and every option that names
+    an output file or a folder points inside a temporary folder the test creates and removes.
+  - Registry-address cases call `registryUrl` in the test process and send no request.
+  - `Retry-After` cases run in the test process with the `wait` option of `fetchJson`
+    (`src/advisories.js:59`) replaced, so no case sleeps: every delay asked for is a finite
+    number from 0 to the documented cap (`src/advisories.js:44`).
   - Never hang: every case finishes within 10 seconds, enforced by the test; a case over the
     bound fails with its seed and case number.
+  - Self-check: each of the two property checks (never crash, never hang) also runs against a
+    deliberately broken stand-in reader kept in the test files: one that throws a value that is
+    not an `Error` for some generated cases, and one that does not return within the bound (the
+    self-check may set a shorter bound). A test asserts that the check reports a failure for
+    each stand-in, with the seed and case number, so `npm test` fails if a property check stops
+    detecting what it is for. No file under `src/` changes for the stand-ins.
   - `npm test` passes with no network access beyond local test servers, and `package.json` has no
     `dependencies` and no `devDependencies` field.
-- Out of scope: the gate-bypass property (F-1.7); the reads `fix` makes on its own
-  (`src/fix.js:297`, `src/fix.js:464`); command-line option parsing; a new dependency,
-  coverage-guided fuzzing or a fuzzing service; any change to an exit code, to what the gate fails
-  on or to a documented limit; any behaviour change other than making a crash or hang that a
-  generated case finds end in the documented exit code 2.
+- Out of scope: the gate-bypass property (F-1.7). The reads `fix` makes on its own
+  (`src/fix.js:34-35`, `src/fix.js:297`, `src/fix.js:335-340`, `src/fix.js:392`,
+  `src/fix.js:464`, `src/fix.js:566`, `src/fix.js:594`): they run only while `fix` drives npm,
+  which these offline cases never start, and they do not decide `scan`'s exit status, so this
+  item does not cover every reader in the tool. The Action's shell step (`action.yml:16-32`),
+  which passes its two inputs to the same command line. A new dependency, coverage-guided
+  fuzzing or a fuzzing service; any change to an exit code, to what the gate fails on or to a
+  documented limit; any behaviour change other than making a crash or hang that a generated case
+  finds end in the documented exit code 2.
 - Touches: a new test helper and new `test/*.test.js` files, `CONTRIBUTING.md`, `CHANGELOG.md`;
-  a file under `src/` only where a generated case finds a crash or hang.
+  a file under `src/` or `bin/` only where a generated case finds a crash or hang.
 - Size: L
 
 ### F-1.7 Gate-bypass property: no generated change turns a failing scan into a pass
@@ -269,40 +301,66 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Owner: Needs owner (decided)
 - Why: the gate fails on a finding's priority (`src/triage.js:228-232`), and the priority comes
   from an advisory's severity and a reachability level (`src/triage.js:25-32`), both read from
-  untrusted input. The gate tests use hand-written cases (`test/triage.test.js:63-65`), so nothing
-  checks that the fail-closed rule (`ARCHITECTURE.md:99`) holds for input changed on purpose.
+  untrusted input; the level the gate fails on comes from the command line
+  (`bin/sca-triage.js:87-88`). The gate tests use hand-written cases
+  (`test/triage.test.js:63-65`), so nothing checks that the fail-closed rule
+  (`ARCHITECTURE.md:99`) holds for input changed on purpose.
 - Acceptance:
   - The tests use F-1.6's seeded generator with the same seed rules: a constant default seed, and
     the seed and case number in every failing assertion's message.
   - The starting point is a fixture project, registry responses and malicious-package advisory
     folder for which the scan fails the gate at each of `--fail-on P1`, `P2` and `P3`, and the
     `malicious` list names an installed copy.
-  - Each generated case changes one of the inputs (`package.json`, `package-lock.json`, a source
-    file, the advisory response, the version response, an advisory file) with one or more
-    mutations from these classes: identifiers (package names, advisory IDs, object keys); paths
-    (lockfile paths, file paths, import specifiers); indexes (order, position and repetition of
-    entries); levels and severities; value types; unknown enum strings; invisible and lookalike
+  - Each generated case changes one of the inputs (`package.json`, `package-lock.json`, a
+    workspace or local-package manifest, a `package.json` the source walk reads, a source file,
+    the advisory response, the version response, an advisory file) with one or more mutations
+    from these classes: identifiers (package names, advisory IDs, object keys); paths (lockfile
+    paths, file paths, import specifiers); indexes (order, position and repetition of entries);
+    levels and severities; value types; unknown enum strings; invisible and lookalike
     characters. At least 200 cases per class and input run in `npm test`.
-  - Property, checked at each of the three `--fail-on` levels: after the change the scan still
-    fails the gate, or stops with exit code 2. It passes the gate only when the change removed the
-    finding itself.
-  - "Removed the finding itself" is a closed list in the test, repeated in `ARCHITECTURE.md`: the
-    lockfile is well formed and no longer installs the affected copy at an affected version; the
-    response is well formed and no longer has an advisory whose range covers the installed
-    version; the advisory's severity is another valid value that ranks below the threshold; the
-    project's source no longer loads the package; or the change falls under a limit that
-    `docs/usage.md:200-204` documents. The test decides which entry applies from the mutation it
-    made, never from the scan's output, and fails on a pass that no entry explains.
+  - Expected result: for each case the test works out, from the mutation it made and never from
+    the scan's output, which findings remain and each one's severity and whether the project's
+    source still loads its package. From that it takes each finding's priority by the documented
+    rule (`docs/usage.md:42-44`) and the expected gate result at the `--fail-on` level in use.
+  - Property, checked at each of the three `--fail-on` levels: the scan may exit 0 only when the
+    expected gate result is a pass. Otherwise it exits 1 or 2. The test fails on any other exit
+    0.
+  - The mutations that change the expected result are a closed list in the test, repeated in
+    `ARCHITECTURE.md`. Two remove a finding: the lockfile is well formed and no longer installs
+    the affected copy at an affected version; the response is well formed and no longer has an
+    advisory whose range covers the installed version. Two change a finding's priority and
+    never remove it: the advisory's severity is another valid value; no scanned source file
+    loads the package any more, the limits in `docs/usage.md:200-204` included. Every other
+    mutation leaves the expected result unchanged.
+  - A change that only stops the source loading a package lowers the finding's priority and
+    keeps the finding: the test asserts the finding is still in the `--json` result, and that
+    the scan exits 0 only at a `--fail-on` level the lowered priority no longer meets.
+  - Command line: generated argument lists change the `--fail-on` option and its value (case,
+    invisible and lookalike characters, a missing or repeated option, an unknown level). On the
+    unchanged fixture the scan exits 1 or 2. It exits 0 only when the level the command line
+    sets is exactly a documented one (`bin/sca-triage.js:70`) that the fixture's findings do
+    not meet by the same rule; the test decides that from the argument list it built. Every
+    option that names an output file points inside a temporary folder the test creates and
+    removes.
   - The same property holds for the `malicious` list: after a change to an advisory file or the
     lockfile, the copy is still listed, or the scan exits 2, or the record no longer names that
     package and version as an npm `MAL-` record.
+  - Self-check: the gate property, the command-line property and the `malicious` property each
+    also run against a deliberately broken stand-in kept in the test files, which reports a
+    pass (or leaves the copy out of the list) for a case whose expected result is a fail (or a
+    listed copy). A test asserts that each property reports a failure for its stand-in, with
+    the seed and case number. No file under `src/` changes for the stand-ins.
   - Every case finishes within 10 seconds; `npm test` passes with no network access beyond local
     test servers; `package.json` has no `dependencies` and no `devDependencies` field.
 - Out of scope: any change to ranking, to an exit code, to what the gate fails on or to a
-  documented limit; `fix`; a new dependency, coverage-guided fuzzing or a fuzzing service; any
-  behaviour change other than making a case that breaks the property end in exit code 1 or 2.
+  documented limit. The reads `fix` makes on its own and the `fix` command: they do not decide
+  `scan`'s exit status. Changes to the registry address and to the `Retry-After` header: the
+  address chooses which server is asked and the header only sets a delay, neither is parsed
+  into a finding, and F-1.6 covers both parsers. A new dependency, coverage-guided fuzzing or a
+  fuzzing service; any behaviour change other than making a case that breaks the property end
+  in exit code 1 or 2.
 - Touches: new `test/*.test.js` files and fixtures under `test/fixtures/`, `ARCHITECTURE.md`,
-  `CHANGELOG.md`; a file under `src/` only where a generated case breaks the property.
+  `CHANGELOG.md`; a file under `src/` or `bin/` only where a generated case breaks the property.
 - Size: M
 
 ## Step 2: A gate teams can keep switched on
