@@ -44,14 +44,14 @@ npx sca-triage fix .    # upgrade, test, rescan
 - uses: actions/setup-node@v4
   with:
     node-version: 22
-- uses: lansiquo/sca-triage@v1.3.0
+- uses: lansiquo/sca-triage@v1.4.0
   with:
     path: .        # directory with package.json and package-lock.json
     fail-on: P1    # P1, P2, P3 or none
 ```
 
 The Action runs `scan`. Both inputs are optional (defaults shown). The step fails when the gate
-fails and adds the findings table to the job summary. Pin a release tag such as `@v1.3.0`, or a
+fails and adds the findings table to the job summary. Pin a release tag such as `@v1.4.0`, or a
 full commit SHA for the strictest supply-chain safety.
 
 ## Commands
