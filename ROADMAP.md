@@ -230,8 +230,8 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
   `README.md:106-110` documents for usage, input and registry errors. Some
   tests for the code that reads this input already build their inputs in code
   (`test/malicious.test.js:137` builds 50,000 version strings; `test/reachability.test.js:193-209`
-  builds source files from repeated text). None uses a seeded random generator, and none checks
-  the two properties below across generated classes of input.
+  builds source files from repeated text). This item adds seeded generated inputs and the two
+  properties below on top of those hand-written cases.
 - Acceptance:
   - A test helper in this repository provides a seeded pseudo-random generator, used by tests that
     `node:test` runs through `npm test`. The default seed is a constant, so two runs generate the
@@ -303,11 +303,12 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 - Why: the gate fails on a finding's priority (`src/triage.js:228-232`), and the priority comes
   from an advisory's severity and a reachability level (`src/triage.js:25-32`), both read from
   untrusted input; the level the gate fails on comes from the command line
-  (`bin/sca-triage.js:87-88`). The gate tests use hand-written cases
-  (`test/triage.test.js:63-65`). Some tests already change an input on purpose and assert a
-  fail-closed exit: `test/cli.test.js:323-340` alters a lockfile and asserts exit code 2. None
-  generates such changes from a seed, and none checks the gate result across classes of
-  mutation. The rule those checks would hold the scan to is fail closed (`ARCHITECTURE.md:99`).
+  (`bin/sca-triage.js:87-88`). Hand-written tests already exercise the gate
+  (`test/triage.test.js:63-65`), and some change an input on purpose and assert the result:
+  `test/cli.test.js:126-160` rewrites copies of a fixture and asserts exit code 1 and a failed
+  gate; `test/cli.test.js:323-340` alters a lockfile and asserts exit code 2. This item adds
+  seeded generated changes and the properties below on top of those hand-written cases. The
+  rule the properties hold the scan to is fail closed (`ARCHITECTURE.md:99`).
 - Acceptance:
   - The tests use F-1.6's seeded generator with the same seed rules: a constant default seed, and
     the seed and case number in every failing assertion's message.
