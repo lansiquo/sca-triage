@@ -225,8 +225,9 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 
 - Status: planned
 - Owner: Needs owner (decided)
-- Why: `SECURITY.md:5` says the scanned project and registry responses are untrusted, and every
-  error is meant to end in exit code 2 (`bin/sca-triage.js:209-216`, `README.md:106-110`). Some
+- Why: `SECURITY.md:5` says the scanned project and registry responses are untrusted. An
+  error the command throws ends in exit code 2 (`bin/sca-triage.js:209-216`), which
+  `README.md:106-110` documents for usage, input and registry errors. Some
   tests for the code that reads this input already build their inputs in code
   (`test/malicious.test.js:137` builds 50,000 version strings; `test/reachability.test.js:193-209`
   builds source files from repeated text). None uses a seeded random generator, and none checks
@@ -303,8 +304,10 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
   from an advisory's severity and a reachability level (`src/triage.js:25-32`), both read from
   untrusted input; the level the gate fails on comes from the command line
   (`bin/sca-triage.js:87-88`). The gate tests use hand-written cases
-  (`test/triage.test.js:63-65`), so nothing checks that the fail-closed rule
-  (`ARCHITECTURE.md:99`) holds for input changed on purpose.
+  (`test/triage.test.js:63-65`). Some tests already change an input on purpose and assert a
+  fail-closed exit: `test/cli.test.js:323-340` alters a lockfile and asserts exit code 2. None
+  generates such changes from a seed, and none checks the gate result across classes of
+  mutation. The rule those checks would hold the scan to is fail closed (`ARCHITECTURE.md:99`).
 - Acceptance:
   - The tests use F-1.6's seeded generator with the same seed rules: a constant default seed, and
     the seed and case number in every failing assertion's message.
@@ -342,9 +345,17 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
     not meet by the same rule; the test decides that from the argument list it built. Every
     option that names an output file points inside a temporary folder the test creates and
     removes.
-  - The same property holds for the `malicious` list: after a change to an advisory file or the
-    lockfile, the copy is still listed, or the scan exits 2, or the record no longer names that
-    package and version as an npm `MAL-` record.
+  - The same property holds for the `malicious` list. For each change to an advisory file or the
+    lockfile the test works out, from the mutation it made and never from the scan's output,
+    whether the copy is still expected in the list, by the documented matching rule
+    (`docs/usage.md:110-116`). The scan may leave the copy out only when that expected result
+    is "not listed". Otherwise the copy is listed or the scan exits 2. The mutations that make
+    the expected result "not listed" are a closed list in the test, repeated in
+    `ARCHITECTURE.md`. Two remove the match: the lockfile is well formed and no longer installs
+    that copy at a version a record covers; the advisory files are well formed and no longer
+    hold an npm `MAL-` record that covers that package and version. After either, the scan may
+    finish with no entry for the copy in the list, and may exit 0 when the expected gate result
+    is also a pass. Every other mutation leaves the copy expected in the list.
   - Self-check: the gate property, the command-line property and the `malicious` property each
     also run against a deliberately broken stand-in kept in the test files, which reports a
     pass (or leaves the copy out of the list) for a case whose expected result is a fail (or a
