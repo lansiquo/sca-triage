@@ -1,6 +1,6 @@
 # sca-triage
 
-**Fix the vulnerable npm packages your code actually loads, first.**
+**Rank npm vulnerabilities by severity and whether your code loads the package.**
 
 [![npm](https://img.shields.io/npm/v/sca-triage)](https://www.npmjs.com/package/sca-triage)
 [![CI](https://img.shields.io/github/actions/workflow/status/lansiquo/sca-triage/ci.yml?branch=main)](https://github.com/lansiquo/sca-triage/actions/workflows/ci.yml)
@@ -8,7 +8,7 @@
 
 `npm audit` lists everything. sca-triage ranks it:
 
-- **Reachability first.** Packages your code loads rank higher.
+- **Reachability-aware.** A high or critical advisory in a package your code loads is P1; not loaded, P2.
 - **Smallest safe upgrade.** `fix` picks the least change that clears each advisory.
 - **Proven by your tests.** It runs `npm test` before and after, and saves an evidence report.
 
@@ -51,7 +51,7 @@ Reachability only lowers priority. It never hides a finding.
 
 ## Safety
 
-- `scan` and `plan` only read files. `fix` edits your project: run it on a clean git tree.
+- `scan` and `plan` never change your code, `package.json` or lockfile. They write only the report files you ask for (such as `--markdown`, `--sbom`, `--vex`). `fix` edits your project: run it on a clean git tree.
 - Installs run with `--ignore-scripts`.
 - Zero findings means none known today, not a certification.
 

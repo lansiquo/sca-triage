@@ -13,8 +13,9 @@ a project that has a `package-lock.json`.
 first time and asks before it does. To install it instead, run `npm install -g sca-triage` and drop
 the `npx`.
 
-`scan` and `plan` only read `package.json`, `package-lock.json`, workspace manifests and source
-files. They don't need `node_modules`. `fix` changes the project: read
+`scan` and `plan` read `package.json`, `package-lock.json`, workspace manifests and source
+files, and never change them. They write only the report files you ask for (such as `--markdown`,
+`--sbom` and `--vex`). They don't need `node_modules`. `fix` changes the project: read
 [Fix your project](#fix-your-project) before you run it.
 
 ## GitHub Action
