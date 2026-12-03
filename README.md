@@ -51,7 +51,7 @@ Reachability only lowers priority. It never hides a finding.
 
 ## Safety
 
-- `scan` and `plan` never change your code, `package.json` or lockfile. They write only the report files you ask for (such as `--markdown`, `--sbom`, `--vex`). `fix` edits your project: run it on a clean git tree.
+- `scan` and `plan` write only the report files you name (`--markdown`, `--sbom`, `--vex` and any other output option `--help` lists; an existing file at that path is overwritten) and change nothing else. `fix` edits your project: run it on a clean git tree.
 - Installs run with `--ignore-scripts`.
 - Zero findings means none known today, not a certification.
 
