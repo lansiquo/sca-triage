@@ -34,8 +34,9 @@ const SCAN_OPTIONS = ['--json', '--fail-on', '--markdown', '--sbom', '--vex', '-
 const PLAN_OPTIONS = ['--min-priority', '--allow-major', '--dry-run'];
 // A single argument is limited by the operating system (about 128 KB on Linux, and 32 KB for the
 // whole command line on Windows), so a command-line case cannot reach 4 MB.
-const MAX_ARG = process.platform === 'win32' ? 8000 : 100_000;
-const MAX_TOTAL = process.platform === 'win32' ? 24_000 : 900_000;
+// The limits are in bytes, and a character may take three (UTF-8), so a long argument stays under 30,000 characters.
+const MAX_ARG = process.platform === 'win32' ? 8000 : 30_000;
+const MAX_TOTAL = process.platform === 'win32' ? 24_000 : 600_000;
 
 // A valid `scan` or `plan` argument list. Output files and folders are relative names: the
 // child runs in the test's temporary folder, so every one is inside it.
@@ -93,7 +94,7 @@ const CLI_CLASSES = {
       case 3: args.push(`--${long()}`); break;
       default: for (let n = rng.range(100, 5000); n > 0; n--) args.push(rng.pick(['x', '--json', 'scan'])); break;
     }
-    while (args.join(' ').length > MAX_TOTAL) args.pop();
+    while (Buffer.byteLength(args.join(' ')) > MAX_TOTAL) args.pop();
     return args;
   },
   lookalike(rng) {
