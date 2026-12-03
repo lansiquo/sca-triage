@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { registryUrl } from '../src/advisories.js';
 import {
-  READERS, FIXTURE_PROJECT, MAX_OVERSIZE, assertCovered, damage, lookalike, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir, WRONG_TYPES,
+  READERS, FIXTURE_PROJECT, MAX_OVERSIZE, assertCovered, fuzzSeed, makeRng, PATH_OPTIONS, pathsOutside, damage, lookalike, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir, WRONG_TYPES,
 } from './fuzz-helper.js';
 
 const work = tempDir();
@@ -78,7 +78,7 @@ const CLI_CLASSES = {
     switch (rng.int(5)) {
       case 0: args.push(rng.pick(['--fail-on', '--min-priority']), value()); break;
       case 1: args.push(rng.pick(['--markdown', '--sbom', '--vex']), rng.pick(['.', 'missing/dir/out.json', 'advisories/'])); break; // a folder, or a folder that is not there
-      case 2: args.push('--malicious-advisories', rng.pick([join(FIXTURE_PROJECT, 'package.json'), '.', 'missing'])); break;
+      case 2: args.push('--malicious-advisories', rng.pick(['package.json', '.', 'missing'])); break;
       case 3: args[1] = rng.pick([join(FIXTURE_PROJECT, 'package.json'), 'package.json', value()]); break;
       default: args.push(rng.pick(FLAGS), value()); break; // a flag given a value
     }
@@ -90,7 +90,7 @@ const CLI_CLASSES = {
     switch (rng.int(5)) {
       case 0: args[0] = long(); break;
       case 1: args[1] = long(); break;
-      case 2: args.push(rng.pick(['--markdown', '--sbom', '--vex']), long()); break;
+      case 2: args.push(rng.pick(['--markdown', '--sbom', '--vex']), `./${long()}`); break; // relative: inside the temporary folder
       case 3: args.push(`--${long()}`); break;
       default: for (let n = rng.range(100, 5000); n > 0; n--) args.push(rng.pick(['x', '--json', 'scan'])); break;
     }
@@ -111,8 +111,19 @@ const CLI_CLASSES = {
   },
 };
 
-// The generated list is never `fix`: no argument is exactly "fix".
-const noFix = (args) => args.map((a) => (a === 'fix' ? 'fixx' : a));
+// The generated list is never `fix` (no argument is exactly "fix"), and a path option whose value
+// would leave the temporary folder (a mutation can move the fixture path into its place) gets a
+// name inside it instead.
+function confine(args) {
+  const out = args.map((a) => (a === 'fix' ? 'fixx' : a));
+  out.forEach((a, i) => {
+    const eq = PATH_OPTIONS.find((o) => a.startsWith(`${o}=`));
+    const k = eq ? i : (PATH_OPTIONS.includes(a) ? i + 1 : -1);
+    if (k < 0 || k >= out.length || !pathsOutside(eq ? [a] : [a, out[k]], work.dir).length) return;
+    out[k] = eq ? `${eq}=moved.out` : 'moved.out';
+  });
+  return out;
+}
 
 for (const [klass, gen] of Object.entries(CLI_CLASSES)) {
   test(`command line: ${klass} argument lists end in exit code 0, 1 or 2 and print no stack trace`, async () => {
@@ -120,10 +131,29 @@ for (const [klass, gen] of Object.entries(CLI_CLASSES)) {
       reader: 'cli',
       klass,
       n: 200,
-      prepare: (rng) => ({ args: noFix(gen(rng)), cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: registry.url } }),
+      prepare: (rng) => ({ args: confine(gen(rng)), cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: registry.url } }),
     });
   });
 }
+
+test('command line: no generated path option, in any class, resolves outside the temporary folder (default seed and two others)', () => {
+  for (const seed of [fuzzSeed(), 1, 424242]) {
+    for (const [klass, gen] of Object.entries(CLI_CLASSES)) {
+      for (let i = 0; i < 200; i++) {
+        const args = confine(gen(makeRng(seed, `cli/${klass}/child/${i}`)));
+        assert.deepEqual(pathsOutside(args, work.dir), [], `seed=${seed} cli/${klass} case=${i}`);
+      }
+    }
+  }
+});
+
+test('command line: the path check reports a path outside the folder', () => {
+  const cwd = work.dir;
+  assert.deepEqual(pathsOutside(['scan', '.', '--markdown', '//'], cwd), ['//']);
+  assert.deepEqual(pathsOutside(['scan', '.', '--vex=/etc/x'], cwd), ['/etc/x']);
+  assert.deepEqual(pathsOutside(['scan', '.', '--malicious-advisories', '../a'], cwd), ['../a']);
+  assert.deepEqual(pathsOutside(['scan', '.', '--sbom', './///', '--markdown', 'out.md'], cwd), []);
+});
 
 test('command line: no case wrote to the fixture project, the folder every case reads', () => {
   assert.equal(fixtureFiles(), fixtureBefore);

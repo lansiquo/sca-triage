@@ -97,7 +97,7 @@ for (const klass of READERS.malicious) {
       prepare: (rng, i) => {
         const own = tempDir('sca-fuzz-mal-');
         writeAdvisories(join(own.dir, 'advisories'), advisoryCase(rng, i, klass));
-        return { args: ['scan', FIXTURE_PROJECT, '--json', '--malicious-advisories', join(own.dir, 'advisories')], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
+        return { args: ['scan', FIXTURE_PROJECT, '--json', '--malicious-advisories', 'advisories'], cwd: own.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
       },
     });
   });

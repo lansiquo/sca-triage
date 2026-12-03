@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir, availableParallelism } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SEED_ENV = 'SCA_TRIAGE_FUZZ_SEED';
@@ -175,6 +175,22 @@ async function pool(items, limit, fn) {
   }));
 }
 
+// Options that name a file or folder the command writes or reads. Every generated value for one
+// must resolve inside the case's own temporary folder (its working directory).
+export const PATH_OPTIONS = ['--markdown', '--sbom', '--vex', '--malicious-advisories'];
+export function pathsOutside(args, cwd) {
+  const root = resolve(cwd);
+  const outside = [];
+  args.forEach((a, i) => {
+    const eq = PATH_OPTIONS.find((o) => a.startsWith(`${o}=`));
+    const value = eq ? a.slice(eq.length + 1) : (PATH_OPTIONS.includes(a) ? args[i + 1] : undefined);
+    if (value === undefined) return;
+    const full = resolve(root, value);
+    if (full !== root && !full.startsWith(root + sep)) outside.push(value);
+  });
+  return outside;
+}
+
 // Runs `n` cases of one class as child processes. `prepare(rng, i)` returns { args, env, cwd,
 // cleanup, expect } for one case (it may create files); `expect(result)` may return an extra
 // failure text. The first failing case by number is reported.
@@ -183,6 +199,11 @@ export async function runChildCases({ reader, klass, prepare, n = MIN_CHILD_CASE
   await pool(Array.from({ length: n }, (_, i) => i), Math.max(2, availableParallelism()), async (i) => {
     const c = await prepare(makeRng(seed, `${reader}/${klass}/child/${i}`), i);
     try {
+      const outside = pathsOutside(c.args, c.cwd);
+      if (outside.length) {
+        failures.push([i, `was given a path outside its temporary folder: ${outside[0].slice(0, 60)}`, c.args.slice(0, 12)]);
+        return;
+      }
       // A NUL cannot be passed to a process, so the case carries a zero-width space instead.
       const r = await runCli(c.args.map((a) => a.replaceAll('\0', '\u200b')), { env: c.env, cwd: c.cwd, bound });
       const why = childVerdict(r, bound) ?? c.expect?.(r) ?? null;
