@@ -50,6 +50,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refused when `latest` cannot be read. The workflow then moves the `v1` tag to the release, only
   forwards and only for 1.x versions; if GitHub refuses that push, the job fails and prints the
   command that moves `v1` by hand. [W-sca-triage-11]
+- **README: now a short npm page.** The README is about 260 words: what the tool does, a quick
+  start, the Action, the priorities, and safety. It has badges for the npm version, CI and
+  licence, and every link is absolute so it works on npm. The Action example now uses `@v1`. The
+  detail that left it, the Action inputs, the provenance status and the lockfile limits, moved
+  to `docs/usage.md`. No behavior changed. [W-sca-triage-39]
 
 ### Fixed
 - `scan` now rejects output options that name the same file through a symbolic or hard link,
