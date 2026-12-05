@@ -7,25 +7,42 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-02
+
+### Security
+- Dependencies loaded only from built `dist/` or `build/` files, or files with an unusual
+  extension such as `.txt`, could rank `not-imported`. Those files are now read when the
+  project's code loads them by path inside the project; paths outside the project or into
+  `node_modules` remain excluded (GHSA-3hpw-xmwr-v8qh).
+- Reachability now also reads each scanned file as plain text so missed imports cannot silently
+  lower the gate ranking. Imports in comments or strings can therefore count as loaded.
+  Files over 2 MB remain unread. Extensionless files without a Node shebang are now read when
+  loaded by relative path or named as the project's `main` or `bin` (GHSA-3hpw-xmwr-v8qh).
+- Lockfiles now reject installed registry entries without a usable version, with exit code 2.
+  Git, `file:` and URL dependencies without a version still produce a warning and are skipped.
+  Projects with `npm-shrinkwrap.json` now exit 2 because npm installs from that file instead
+  of the supported `package-lock.json` (GHSA-3hpw-xmwr-v8qh).
+- Workspace patterns now match without regular-expression backtracking. Matching is unchanged
+  except that `**` also matches folder names containing a line break, as npm does. Patterns or
+  matched lockfile folder names over 8192 characters exit 2 (GHSA-3hpw-xmwr-v8qh).
+- Registry errors no longer disclose credentials or tokens from `SCA_TRIAGE_REGISTRY`.
+  They show only scheme, host and port, redact content after the host, and do not echo invalid
+  URLs. Exit-code definitions are unchanged (GHSA-3hpw-xmwr-v8qh).
+
+Compatibility: the new opt-in outputs preserve exit-code definitions and the meaning of
+`--fail-on`. Security fixes can correctly change findings or turn invalid input into an error;
+scan outcomes are not guaranteed to match 1.3.0. Review gate expectations when updating.
+GHSA-vgjq-gfc7-fjvv was already fixed in 1.3.0.
+
 ### Added
 - **CycloneDX SBOM from `scan` (`--sbom <file>`).** `sca-triage scan . --sbom sbom.json` writes
   a CycloneDX 1.5 JSON SBOM built from `package-lock.json`, without running npm: one component
   per installed copy, with `name`, `version`, a `purl` (`pkg:npm/%40scope/name@1.0.0`, under the
   real name for an aliased copy) and a `bom-ref` that is the copy's lockfile path, so two copies of
-  one package and version stay apart. The exit code and the other output don't change, and a
-  failed scan exits with code 2 and writes no SBOM. `plan` and `fix` reject the option. [F-1.1]
-- **CycloneDX VEX from `scan` (`--vex <file>`).** `sca-triage scan . --vex vex.json` writes a
-  CycloneDX 1.5 JSON VEX file with one `vulnerabilities` entry per advisory of each finding (as
-  many as `summary.advisories`), each with the advisory ID, its source URL and an `affects[].ref`
-  to the copy's component, which has the `bom-ref` and `purl` the SBOM gives it. Every entry has
-  `analysis.state` `in_triage` and no justification, at every reachability level, and
-  `analysis.detail` names the level and says the analysis is import-level, not a call graph: the
-  `analysis.state` is never `not_affected`. Advisory IDs and URLs are copied as given and may
-  contain that text. The exit code and the other output don't change. `--vex`, `--sbom` and
-  `--markdown` must name different files: equal paths, symbolic links in any path component and
-  hard links to the same existing file exit 2 before any output is written. A failed scan exits
-  with code 2 and writes no VEX.
-  `plan` and `fix` reject the option. [F-1.2]
+  one package and version stay apart. Successful output writes preserve the scan's exit code
+  and other output. Input or analysis failures before output writing exit 2 without writing
+  an SBOM. Later output-write failures can leave earlier files, as described below.
+  `plan` and `fix` reject the option. [F-1.1]
 - **Malicious-package flag from local OSV advisories (`--malicious-advisories <dir>`).** `scan`
   reads the OSV files in a folder you supply, with no download, and lists every installed copy
   that a `MAL-` record for npm names, by real package name and by `versions` or a `SEMVER` range,
@@ -34,8 +51,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   code; the gate still follows `--fail-on`. A missing folder, a symbolic link in it, or a file over
   2 MB, not UTF-8 JSON, with a repeated key, nested over 64 levels or not an OSV record exits 2.
   [F-1.3]
+- **CycloneDX VEX from `scan` (`--vex <file>`).** `sca-triage scan . --vex vex.json` writes a
+  CycloneDX 1.5 JSON VEX file with one `vulnerabilities` entry per advisory of each finding (as
+  many as `summary.advisories`), each with the advisory ID, its source URL and an `affects[].ref`
+  to the copy's component, which has the `bom-ref` and `purl` the SBOM gives it. Every entry has
+  `analysis.state` `in_triage` and no justification, at every reachability level, and
+  `analysis.detail` names the level and says the analysis is import-level, not a call graph: the
+  `analysis.state` is never `not_affected`. Advisory IDs and URLs are copied as given and may
+  contain that text. Successful output writes preserve the scan's exit code and other output.
+  `--vex`, `--sbom` and `--markdown` must name different files: equal destinations, including
+  symbolic or hard links identifying the same file, exit 2 before any output is written.
+  Linked directories with distinct destinations are allowed. Input or analysis failures before
+  output writing exit 2 without writing SBOM or VEX files. Outputs are written sequentially:
+  SBOM, then VEX, then Markdown. A later output-write failure exits 2 but can leave earlier files;
+  output writing is not atomic.
+  `plan` and `fix` reject the option. [F-1.2]
 
 ### Changed
+- CI now runs the pinned sast-triage Action as a source-security gate. [W-sca-triage-14]
+- The merged roadmap records SBOM, malicious-package and VEX progress and the planned
+  safeguards and gate-usability work. Future roadmap items are not shipped features. [#19, #21, #23]
 - **README: shorter and easier to follow.** It is now about half as long, at under 900 words. It
   opens with what the tool does, its status, the npm and GitHub Action quick start, the common
   commands, ranking, a short `fix` walkthrough, exit codes and the main limits. The detail moved,
@@ -83,40 +118,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not fail the test. A slowdown below both the growth limit and the ceiling still passes.
   [W-sca-triage-20]
 
-### Security
-- Lockfiles: an installed entry with no usable version was skipped, with a warning that called it
-  a git, file or URL dependency, whenever its `resolved` value wasn't a registry tarball URL, even
-  when npm installs it from the registry. Such an entry now stops the scan with exit code 2. Git,
-  `file:` and URL dependencies with no version are still skipped with a warning
-  (GHSA-3hpw-xmwr-v8qh)
-- Lockfiles: in a project with an `npm-shrinkwrap.json`, which npm installs from instead of
-  `package-lock.json`, `scan`, `plan` and `fix` still read only `package-lock.json`, so the gate
-  could pass on a tree npm never installs. Such a project now stops with exit code 2
-  (GHSA-3hpw-xmwr-v8qh)
-- Workspaces: a crafted workspace pattern could make `scan`, `plan` and `fix` run for hours,
-  because patterns were matched with a regular expression that backtracks. They are now matched
-  without backtracking and match the same folders as before, except that `**` now also matches a
-  folder name with a line break, as npm does. A workspace pattern, or a lockfile folder matched
-  against one, longer than 8192 characters now stops with exit code 2 (GHSA-3hpw-xmwr-v8qh)
-- Registry: errors no longer print credentials or tokens from `SCA_TRIAGE_REGISTRY`. They show
-  only its scheme, host and port, with anything after the host as `***`, and an address that is
-  not a valid URL is no longer echoed. Exit codes are unchanged (GHSA-3hpw-xmwr-v8qh)
-- Reachability: a vulnerable package could rank below the default gate when its `require()` or
-  `import()` followed code the scanner misread, such as a division after a word like `return` used
-  as a property name. Every source file that is read is now also read as plain text, and a
-  `require()`, `import()` or `import ... from` of a package name written as a string counts as
-  loaded even when it sits in a comment or a string, so a reviewer may see a package marked loaded
-  that is not. A file over 2 MB is not read (GHSA-3hpw-xmwr-v8qh)
-- Reachability: an extensionless file without a Node shebang was never read, so a vulnerable
-  package only such a file loads could rank below the default gate. It is now read when a scanned
-  file requires it by a relative path, or when the project's `package.json` names it as `main` or
-  `bin` (GHSA-3hpw-xmwr-v8qh)
-- Reachability: a file the project's code loads by a relative path was not read when it sat in the
-  root `dist/` or `build/` folder or had an extension the scan doesn't list, so with `main.cjs`
-  running `require('./dist/entry.cjs')` or `require('./entry.txt')`, a vulnerable package only that
-  file loads ranked `not-imported`. Such a file is now read wherever it is inside the project and
-  whatever its extension; a load that leads outside the project or into `node_modules` is still
-  not read (GHSA-3hpw-xmwr-v8qh)
+### Next
+- The SBOM still lacks dependency relationships, hashes and licences. F-2.5 plans relationships,
+  integrity hashes and stated omissions; licence inventory is planned in F-3.4.
+- The malicious-package check does not skip withdrawn advisories yet (F-1.5).
+
 
 ## [1.3.0] - 2026-11-12
 
@@ -315,7 +321,8 @@ fixed release) instead of 3.
 - GitHub Action (`lansiquo/sca-triage@v1`).
 - A lab app with known-vulnerable dependencies (`lab/`) to try it on (removed in 1.2.1).
 
-[Unreleased]: https://github.com/lansiquo/sca-triage/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/lansiquo/sca-triage/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/lansiquo/sca-triage/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/lansiquo/sca-triage/compare/v1.2.4...v1.3.0
 [1.2.4]: https://github.com/lansiquo/sca-triage/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/lansiquo/sca-triage/compare/v1.2.2...v1.2.3
