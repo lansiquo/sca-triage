@@ -13,9 +13,42 @@ a project that has a `package-lock.json`.
 first time and asks before it does. To install it instead, run `npm install -g sca-triage` and drop
 the `npx`.
 
-`scan` and `plan` only read `package.json`, `package-lock.json`, workspace manifests and source
-files. They don't need `node_modules`. `fix` changes the project: read
+`scan` and `plan` read `package.json`, `package-lock.json`, workspace manifests and source
+files. They write only the report files you name (`--markdown`, `--sbom`, `--vex` and any other
+output option `--help` lists), overwrite a file already at a path you name, and change nothing else.
+They don't need `node_modules`. `fix` changes the project: read
 [Fix your project](#fix-your-project) before you run it.
+
+## GitHub Action
+
+```yaml
+- uses: actions/checkout@v4
+- uses: actions/setup-node@v4
+  with:
+    node-version: 22
+- uses: lansiquo/sca-triage@v1
+  with:
+    path: .        # directory with package.json and package-lock.json
+    fail-on: P1    # P1, P2, P3 or none
+```
+
+The Action runs `scan`. Both inputs are optional (defaults shown). The step fails when the gate
+fails and adds the findings table to the job summary. `@v1` is a tag that moves to each 1.x
+release, so you get fixes without editing the workflow. For a fixed version, pin a release tag
+such as `@v1.3.0`, or a full commit SHA for the strictest supply-chain safety.
+
+## About
+
+sca-triage finds known vulnerabilities in the tree locked in `package-lock.json`, using the advisory
+data `npm audit` uses: the GitHub Advisory Database, via the npm registry. Its companion for source
+code, [sast-triage](https://github.com/lansiquo/sast-triage), ranks Semgrep findings P1 to P3.
+
+sca-triage is published on [npm](https://www.npmjs.com/package/sca-triage) and as a GitHub Action.
+The [publish workflow](https://github.com/lansiquo/sca-triage/blob/main/.github/workflows/publish.yml)
+publishes each version after 1.3.0 to npm with
+[provenance](https://docs.npmjs.com/generating-provenance-statements): npm shows the commit and the
+workflow run that built it. Version 1.3.0 has no provenance. [CONTRIBUTING.md](../CONTRIBUTING.md#releases)
+covers the release checks and the `v1` tag.
 
 ## Commands and options
 
@@ -207,6 +240,9 @@ and the contents of the evidence folder in full.
 - **npm projects** with `package-lock.json` v2 or v3 (npm 7+). The error for a v1 lockfile says
   how to regenerate it. The tool rejects a lockfile entry whose name or version doesn't match its
   registry tarball. It skips a git, file or URL dependency with no version, with a warning.
+  It stops with exit code 2 if there is an `npm-shrinkwrap.json`, because npm installs from that
+  file instead. It also stops with exit code 2 on a workspace pattern, or a lockfile folder matched
+  against one, over 8192 characters.
 - **Results reflect the advisory database at scan time.** Zero findings is not a certification.
 - **Registry.** The tool retries timeouts, network errors and 429, 500, 502, 503 and 504 responses
   (3 attempts, honouring `Retry-After`) before it reports a registry error.
