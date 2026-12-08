@@ -9,9 +9,43 @@ test('rejects advisory responses that are not the documented shape', () => {
   for (const raw of [null, [], 'ok', { lodash: 'nope' }, { lodash: [{ severity: 'high' }] }, { lodash: [null] }, ...badSeverity]) {
     assert.throws(() => normalizeAdvisories(raw), /advisory response/, JSON.stringify(raw));
   }
+  // Every other field it reads must have its documented type too: a deeply nested value used
+  // to overflow the stack when stringified, here or when the findings were printed.
+  for (const [field, depth, raw] of nestedAdvisoryFields()) {
+    assert.throws(() => normalizeAdvisories(JSON.parse(raw)), /advisory response for "lodash" has an invalid /, `${field} at depth ${depth}`);
+  }
+  for (const field of [{ id: true }, { url: 1 }, { title: ['t'] }, { cwe: 'CWE-1' }, { cwe: [1] }, { cvss: 'high' }, { cvss: { score: '7.5' } }]) {
+    const raw = { lodash: [{ vulnerable_versions: '*', severity: 'high', ...field }] };
+    assert.throws(() => normalizeAdvisories(raw), /advisory response for "lodash" has an invalid /, JSON.stringify(field));
+  }
   const out = normalizeAdvisories({ lodash: [{ url: 'https://github.com/advisories/GHSA-1', vulnerable_versions: '<4.17.21', severity: 'high' }] });
   assert.equal(out.lodash[0].ghsa, 'GHSA-1');
   assert.equal(Object.getPrototypeOf(out), null);
+});
+
+// Advisory responses, as registry JSON text, where one field is an array or object nested
+// 100,000, 1,000 or 10 levels deep. `id` is read only when there is no `url`.
+function* nestedAdvisoryFields() {
+  const nest = (open, close, depth) => `${open.repeat(depth)}"x"${close.repeat(depth)}`;
+  for (const field of ['id', 'url', 'title', 'cwe', 'cvss.score']) {
+    for (const [open, close] of [['[', ']'], ['{"a":', '}']]) {
+      for (const depth of [100_000, 1_000, 10]) {
+        const value = nest(open, close, depth);
+        const fields = field === 'cvss.score' ? `"cvss":{"score":${value}}` : `"${field}":${value}`;
+        yield [field, depth, `{"lodash":[{"vulnerable_versions":"<4.17.21","severity":"high",${fields}}]}`];
+      }
+    }
+  }
+}
+
+test('fetchAdvisories refuses a deeply nested registry response with the ordinary error', async (t) => {
+  const saved = process.env.SCA_TRIAGE_REGISTRY;
+  t.after(() => { if (saved === undefined) delete process.env.SCA_TRIAGE_REGISTRY; else process.env.SCA_TRIAGE_REGISTRY = saved; });
+  const [, , body] = [...nestedAdvisoryFields()].find(([field, depth, raw]) => field === 'url' && depth === 100_000 && raw.includes('"url":['));
+  await withServer([{ status: 200, body }], async (url) => {
+    process.env.SCA_TRIAGE_REGISTRY = url;
+    await assert.rejects(fetchAdvisories([{ name: 'lodash', version: '4.17.20' }]), /^Error: advisory response for "lodash" has an invalid url$/);
+  });
 });
 
 test('requires https for the registry, except on localhost', () => {
