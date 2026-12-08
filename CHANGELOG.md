@@ -82,13 +82,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ceiling is retried like one over the growth limit, up to 7 runs per size, so one slowed run does
   not fail the test. A slowdown below both the growth limit and the ceiling still passes.
   [W-sca-triage-20]
-- `scan`, `plan` and `fix` stopped with "Maximum call stack size exceeded" when a registry
-  advisory's `url`, `id`, `title`, `cwe` or `cvss.score` was a deeply nested array or object, for
-  example a `url` nested 100,000 arrays deep. Each of these fields must now have its documented
-  type (`url`, `title`: string; `id`: number or string; `cwe`: list of strings; `cvss`: object
-  with a numeric `score`), and any other value stops the command with exit code 2 and an
-  "advisory response ... has an invalid <field>" error, like other malformed responses.
-  [W-sca-triage-40]
+- A registry advisory field nested very deeply could stop `scan` or `plan` with "Maximum call
+  stack size exceeded" (exit code 2) instead of the usual malformed-response error. For example,
+  a `url` nested 100,000 arrays deep did this in `scan` and `plan`, and a `cwe` nested as deep did
+  it in `scan --json` only. Now, when `url`, `id`, `title`, `cwe` or `cvss` is present and not
+  null, it must have the expected type: `url` and `title` a string, `id` a number or string,
+  `cwe` a list of strings, and `cvss` an object whose `score` is absent, null or a number. Any
+  other value stops `scan` and `plan` with exit code 2 and the error `advisory response for
+  "<name>" has an invalid <field>`, like other malformed responses. [W-sca-triage-40]
 
 ### Security
 - Lockfiles: an installed entry with no usable version was skipped, with a warning that called it
