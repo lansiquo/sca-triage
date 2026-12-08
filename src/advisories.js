@@ -109,6 +109,16 @@ export async function fetchAdvisories(installs) {
   return normalizeAdvisories(raw);
 }
 
+// The other advisory fields read below, each optional, and the type it must have when present.
+// Anything else is refused, never stringified: a deeply nested array overflows the stack.
+const OPTIONAL_FIELDS = {
+  id: (v) => typeof v === 'number' || typeof v === 'string',
+  url: (v) => typeof v === 'string',
+  title: (v) => typeof v === 'string',
+  cwe: (v) => Array.isArray(v) && v.every((c) => typeof c === 'string'),
+  cvss: (v) => isPlainObject(v) && (v.score == null || typeof v.score === 'number'),
+};
+
 // The response decides what is reported as vulnerable, so anything that isn't the
 // documented shape is an error (exit 2), never "no advisories".
 export function normalizeAdvisories(raw) {
@@ -122,6 +132,9 @@ export function normalizeAdvisories(raw) {
       }
       if (!['info', 'low', 'moderate', 'high', 'critical'].includes(a.severity)) {
         throw new Error(`advisory response for "${name}" has an invalid or missing severity`);
+      }
+      for (const [field, valid] of Object.entries(OPTIONAL_FIELDS)) {
+        if (a[field] != null && !valid(a[field])) throw new Error(`advisory response for "${name}" has an invalid ${field}`);
       }
     }
     out[name] = list.map((a) => ({
