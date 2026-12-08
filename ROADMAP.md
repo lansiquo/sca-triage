@@ -72,10 +72,10 @@ the SBOM gives them, and the malicious-package flag reuses the same inventory. F
 Step 2 because F-2.3 would fail the gate on these matches, and a withdrawn record should stop
 matching first.
 
-F-2.6 is the first Step 2 item to be built, after F-1.6, F-1.7 and F-1.5 and before F-2.1 to
-F-2.5. It adds a second, optional gate that fails on advisory severity alone, for teams whose
-rules are written in terms of severity and who want a gate result that does not depend on
-reachability analysis. The default gate and the exit codes stay as they are when the option is
+F-2.6 is the first Step 2 item that changes what the gate lets through, after F-1.6, F-1.7 and
+F-1.5; items that change no gate (F-2.2, F-2.5) may be built before it. F-2.6 adds a second,
+optional gate that fails on advisory severity alone, for teams whose rules are written in terms
+of severity and who want a gate result that does not depend on reachability analysis. The default gate and the exit codes stay as they are when the option is
 absent. Its target release is 1.4.0 if it passes review in time, otherwise 1.5.0.
 
 Steps 2 and 3 come before any `not_affected` statement: accepted risks, fuller SBOM content and a
@@ -105,8 +105,9 @@ adoption. Existing items keep their IDs and rows; eight features are new items i
 | 10 | F-9.4 remediation grouping | 20 | F-10.4 local-only preflight |
 
 The first of these to be built are ranks 3, 2, 14, 11 and 13, in that order: F-2.2, F-9.1, F-9.2,
-F-9.3 and F-2.5. None changes what the gate lets through, an exit code or a gate meaning. F-2.6
-(rank 1) and F-1.5 (rank 12) keep the places this roadmap already gives them. The existing
+F-9.3 and F-2.5, built after the Step 1 prerequisites F-1.6, F-1.7 and F-1.5. None changes what
+the gate lets through, an exit code or a gate meaning. F-2.6 (rank 1) and F-1.5 (rank 12) keep
+the places this roadmap already gives them. The existing
 prerequisite sequence F-1.6, then F-1.7, then F-1.5 keeps its place ahead of later gate work.
 
 ## Step 1: Standard evidence from a scan
@@ -519,6 +520,8 @@ Goal: Every finding says why it has its priority, and the scan and plan results 
     already makes.
   - `npm test` passes offline, and `package.json` still has no `dependencies` field.
   - `docs/usage.md` documents `--explain` and each explanation field, and `--help` shows it.
+  - The command writes no file beyond those `scan` already writes when asked (`--markdown`,
+    `--sbom`, `--vex`), shown by a test that lists the scanned folder before and after.
 - Out of scope: any change to the priority rule, the reachability analysis, the ranking, what
   the gate fails on or an exit code; call-graph analysis; a claim that a finding is or is not
   exploitable; an `explanation` in output without `--explain`; `plan` and `fix`; a new dependency.
@@ -563,6 +566,8 @@ Goal: Every finding says why it has its priority, and the scan and plan results 
   - `docs/usage.md` documents `schemaVersion`, the rule for changing it (a removed or renamed
     field raises it; an added field does not) and every new field; `npm test` passes offline;
     `package.json` still has no `dependencies` field.
+  - The command writes no file beyond those `scan` already writes when asked (`--markdown`,
+    `--sbom`, `--vex`), shown by a test that lists the scanned folder before and after.
 - Out of scope: renaming, removing or retyping any existing field; a JSON schema file or a
   validator; changing the SBOM or VEX files; SARIF itself (F-2.2); data from a source other than
   the advisory lookup `scan` already makes; any change to an exit code or to what the gate fails
