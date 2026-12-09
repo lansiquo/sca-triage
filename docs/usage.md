@@ -39,36 +39,140 @@ files. They don't need `node_modules`. `fix` changes the project: read
 
 | | Meaning | What to do |
 |---|---|---|
-| **P1** | High or critical, and your code loads the package directly or through a dependency | Fix now |
+| **P1** | High or critical, and your code loads the package directly or through a dependency, or the scan could not rule that out | Fix now |
 | **P2** | High or critical but not loaded at runtime, or moderate and loaded | Schedule it |
 | **P3** | Everything else | Batch with routine upgrades |
 
-Each finding gets a reachability level. Three count as loaded:
+Each finding gets a reachability level. Four count as loaded:
 
 - `imported`: your runtime code requires or imports it. A `require(`, `import(` or
   `import ... from` of the package name, written as a string, counts even inside a comment or a
   string.
-- `named`: a string in your runtime code is exactly the name of a direct production dependency, as
-  Express needs to load a view engine (`app.set('view engine', 'ejs')`).
+- `named`: a string in your runtime or test code is exactly the name of a direct production dependency, as
+  Express needs to load a view engine (`app.set('view engine', 'ejs')`), or `package.json` names
+  that dependency (see below).
 - `via-imported`: an imported or named dependency pulls it in.
+- `incomplete`: the scan found no load of it, but something it needed was not read or resolved
+  (see below), so it can't rule a load out. The finding names what was not read.
 
 `config-only` (a development-only package loaded only by tool config files such as
-`vite.config.js`), `test-only` and `not-imported` don't.
+`vite.config.js`), `test-only` and `not-imported` don't. For `config-only`, development-only means
+that `package-lock.json` marks the package `dev` and that no `dependencies`, `optionalDependencies`
+or `peerDependencies` lead to it. Imports and recognised package names in test files count as loaded
+unless the package is development-only for the project: the nearest `package.json` lists it only
+under `devDependencies` and no production declaration reaches it (no `package.json` from there up to
+the project root lists it under `dependencies`, `optionalDependencies` or `peerDependencies`, and
+`package-lock.json` marks the copy `dev`). Only then is the finding `test-only`. A package that
+`package.json` does not declare (a transitive or hoisted package) counts, another folder's
+`devDependencies` entry is never borrowed, and a `package.json` on the way up that cannot be read or
+understood makes the load count, with a warning.
 
 The check covers `require`, `import`, `export … from`, dynamic `import()` and `createRequire()`
 across JS, TS, JSX/TSX, Vue, Svelte and Astro sources. It follows workspaces and aliased packages.
 
-The scan also reads any file in the project that its code loads by a relative path, whatever its
-extension and even under the root `dist/` or `build/` folder (`require('./dist/entry.cjs')`,
-`require('./entry.txt')`), and extensionless files its `package.json` names as `main` or `bin`. A
-load that leads outside the project or into `node_modules` is not read. A file over 2 MB is not
-read, so a package only it loads can still rank below the gate.
+### How ranking decides a package is loaded
+
+Source files are JavaScript-family files and extensionless files with a `node` `#!` line,
+everywhere in the project except `node_modules` and `.git` folders and the build folders (`dist`,
+`build`, `coverage`, `evidence`, `.next`) at the top of the project or a workspace, plus every file
+the list below reaches. A file that runtime code, `main`, `bin`, `module`, `browser` or `exports`
+loads is runtime code whatever its name, so a `main` of `app.test.js` is not test code. A file an npm
+script runs or preloads is runtime code whatever its name, except under the test scripts (`test`,
+`pretest`, `posttest` and names starting `test:`), where it stays test code unless a script that is
+not a test script starts that test script. The scan reads how one script starts another from a closed
+table of the forms it can prove: `npm`, `pnpm` and `yarn` with their options, the folder they run in
+(`--prefix`, `-C`, `--cwd`, `--dir`, `cd <folder> &&`), a workspace or filter that names one
+`package.json` by folder or name, `--` before the name, and `node --run`. A form it cannot prove (an
+option it does not know, a selector it cannot resolve to one `package.json`, a run in every workspace,
+a name known only at run time) makes the script it may start runtime code in every `package.json`,
+with a warning naming the script and the word, unless only test scripts start it. Runtime entry,
+import and preload evidence counts whatever the declaration; any other command or first line the
+scan follows but cannot prove (a word before `node` it does not account for, a folder, selector or
+option before a command that `npm exec`, `pnpm exec` or `yarn node` starts, an unquoted `eval`, an
+`env -S` line with quotes or escapes) produces a warning and counts every script and test file in the
+project as runtime code, unless only test scripts hold it.
+
+**Followed (with Node's own rules):**
+
+- `import`, `import()` and `require` with a literal name or path, including relative paths with a
+  query or fragment, `file:` URLs, files of any extension reached by path, and files in build
+  folders inside the project. A path into `node_modules/<package>` counts that package (below).
+- `package.json`: `main`, `bin`, `exports`, `imports` (patterns included), `browser`, `module`,
+  workspaces.
+- npm scripts: every file a `node` command names, and every `--require`, `--import` and `--loader`
+  value, on the command line or in `NODE_OPTIONS` (in the script, `.npmrc` or an env file the script
+  names, or on a file's `#!` line, read as Linux runs it: after `env -S` in any spelling, and as one
+  word after a direct `node` path). A value that is a package name counts that package as loaded.
+  Node's own options come from `node --help`: one the scan does not know gets a warning, and the
+  word it may take as its value counts as loaded. An option that changes how node finds or loads
+  code (symlink handling, resolution conditions, a type switch, policy, permission or snapshot
+  options), one the scan does not know, or `NODE_PATH`, `NODE_PRESERVE_SYMLINKS` or
+  `NODE_REPL_EXTERNAL_MODULE` set by a script or an env file it names, cannot be proved: it gets a warning, every script and test file
+  counts as runtime code, and a package they load by name counts for every installed copy of it.
+  After a byte order mark, `#!` is no `#!` line and
+  the file is read as JavaScript. A shell file that a script
+  or a `bin` entry runs (after `sh` or `bash`, or directly with a shell's `#!` line or none) is
+  followed the same way.
+- A production dependency whose name appears in a `package.json` value, outside its own `name` and
+  the fields that declare dependencies, counts as named and is never ranked "not loaded". A
+  development-only package named there keeps its development ranking unless `node` preloads it.
+
+A path into `node_modules/<package>` counts that package as loaded, found in `package-lock.json`,
+without reading its files. Nothing inside `node_modules` or `.git` is read, however a path or a link
+reaches it, so a ranking is the same with dependencies installed or not. A file inside `.git` that
+the project loads by path is there and not read, so it counts as unreadable (below). A package name
+whose path leaves its folder (`x/../../lib/a.js`) loads the project file Node finds there, whether or
+not `x` exists. One limit: a project file that is a hard link to a file under `node_modules` or `.git`
+is read as project code, because finding the other name of a hard link would mean listing those
+folders. Another limit: a `#!` line is read the way Linux runs it. On macOS the words after the
+interpreter are split without `-S`, so `#!/usr/bin/env node -r <package>` preloads that package there
+and the scan does not count it (its warning changes no priority); the same holds for a direct `node`
+path followed by spaced words (`#!/usr/local/bin/node -r <package>`).
+
+**When it is unsure:** anything in the list above that cannot be read or resolved (too large,
+unreadable, not understood) ranks affected findings as loaded, with the reason in the
+console, JSON, Markdown and the Action summary. Examples: a file or `package.json` of 2 MB or more, a
+folder it can't list, a `package.json` that isn't JSON, a folder under `node_modules` that
+`package-lock.json` doesn't list, loaded by path, a script word known only at run time (`$NAME`)
+where it could name what runs, command substitution, an unclosed quote. A path the project names
+that is not in the tree (build output, a generated or untracked file, a stale reference) gets a
+warning naming it and changes no ranking. Wrong-type values in the lockfile stop the scan (exit 2).
+
+**Not followed (a finding can rank lower than it should):**
+
+- names built at run time (`require(name)`, string concatenation);
+- what other programs load: a test runner's or bundler's own config, Python or other scripts that
+  start `node` themselves, files run only by a command outside `package.json`;
+- what a program or shell form the scan does not follow starts (for example a quoted command
+  another shell runs in a folder it moved to): this matters for development-only packages and for
+  files the scan does not read;
+- packages a dependency uses without declaring them;
+- workspace copies of registry packages (not advisory-checked).
+
+**The warning for what is not followed:** when the scan sees a load it cannot follow (a name built
+at run time, a script that starts another program or runner), it prints a warning that names the
+file and line (or the script), in the console, JSON, Markdown and the Action summary. The warning
+does not change any priority; it is the signal a reviewer gets for these limits. The same warning
+names a package loaded by name from a `node_modules` folder `package-lock.json` doesn't list (never
+read), and a development-only package's own file that a script runs with `node`. A script start,
+command, `#!` line, `node` option or variable the scan cannot prove is the exception: its warning
+says what it counts as runtime code (above). Scripts that start each other in a loop get a warning; a
+loop reached only from test scripts stays test code. A chain more than 8 deep from a script that is
+not a test script gets a warning, and every script in that `package.json` counts as runtime. Shell
+conditions are not evaluated: in `true || npm test` the scan counts `npm test` as started.
+
+A path outside the project is not read: it isn't project content, and Node resolves package names
+there from outside the project.
+
+A `file:` or link dependency on a local folder is checked against advisories by the name and
+version in its folder's `package.json`; without a version it is skipped with a warning. Only the
+name and version are sent to the registry, never the folder's path, as `npm audit` does.
 
 ## SBOM
 
 `scan --sbom <file>` writes a CycloneDX 1.5 JSON SBOM built from `package-lock.json`, without
 running npm. It has one `components` entry for each installed copy (each `node_modules` entry in
-the lockfile), with `name`, `version`, a `purl` such as `pkg:npm/%40scope/name@1.0.0` and a
+the lockfile, and each local package a `file:` or link dependency names, by its folder), with `name`, `version`, a `purl` such as `pkg:npm/%40scope/name@1.0.0` and a
 `bom-ref`. The `bom-ref` is the copy's lockfile path, so two copies of the same package and version
 get the same `purl` but different `bom-ref` values. An aliased copy (`"foo": "npm:lodash@4.17.20"`)
 is listed under its real name, `lodash`. Workspace folders are not components. A git, file or URL
@@ -182,6 +286,8 @@ allows). Anything beyond it counts as a major upgrade.
 - upgrades an override can't make without changing other copies (**Needs a manual upgrade**, with
   the reason);
 - copies bundled inside another package, which overrides can't change;
+- local packages (`file:` or link dependencies), which `fix` never pins to a registry version:
+  update them in their folder;
 - packages with no fixed version.
 
 [ARCHITECTURE.md](../ARCHITECTURE.md#upgrade-planning) has the planning rules, the failure handling
@@ -200,8 +306,22 @@ and the contents of the evidence folder in full.
 - **Import-level reachability.** "Imported" means your code loads the package, or has a
   `require`/`import` of it, even in a comment or string; it does not mean the vulnerable function
   runs. The tool doesn't see a package loaded by a name built at runtime, or named only in a file
-  that isn't scanned source (a JSON config, say) or is over 2 MB. Reachability only lowers
+  that isn't scanned source (a JSON config, say) and that the project doesn't name as something
+  that runs or loads ([what is not followed](#how-ranking-works)). Reachability only lowers
   priority; it never hides a finding.
+- **Reachability lowers priority only on what was read.** When the scan can't read something it
+  needs (a file of 2 MB or more, a folder it can't list, a `package.json` it can't parse, a script
+  it can't follow, a pattern with too many files), every finding it didn't find loaded ranks as
+  loaded (`incomplete`), since that could load any package, and a warning names what was not read.
+  A file of 2 MB or more whose first character can't start JavaScript (an image, a video, a
+  compiled program) runs nothing, since Node compiles a whole file before running it, so it doesn't
+  count. A lockfile flag such as `dev` or `link` that isn't `true`
+  or `false`, a `name`, `version` or `resolved` that isn't a string, a package `name` or `version`
+  that is empty or has characters outside printable ASCII (a local folder package's own name may
+  contain spaces), a folder path (or a workspace's own name or version) with control or invisible
+  formatting characters, a `bin` that doesn't map command names to files, or `workspaces` that
+  aren't a list of patterns, stops the scan with exit code 2.
+  Folder paths may use any other characters, such as `packages/café` or `packages/my app`.
 - **Tests are the safety net.** An upgrade is only as verified as the project's test suite. During
   `fix`, npm also reads the project's `.npmrc`. `fix` always uses the system `git`.
 - **npm projects** with `package-lock.json` v2 or v3 (npm 7+). The error for a v1 lockfile says
@@ -211,4 +331,5 @@ and the contents of the evidence folder in full.
 - **Registry.** The tool retries timeouts, network errors and 429, 500, 502, 503 and 504 responses
   (3 attempts, honouring `Retry-After`) before it reports a registry error.
   `SCA_TRIAGE_REGISTRY` points the tool at another registry: `https://` only (`http://` only for
-  this machine), with no credentials in the URL.
+  this machine), with no credentials in the URL. A response with a repeated key, at any depth, is
+  malformed and stops the scan with exit code 2.

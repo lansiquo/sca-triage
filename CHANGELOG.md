@@ -118,6 +118,52 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file loads ranked `not-imported`. Such a file is now read wherever it is inside the project and
   whatever its extension; a load that leads outside the project or into `node_modules` is still
   not read (GHSA-3hpw-xmwr-v8qh)
+- Reachability: one rule now decides each ranking from evidence. Only a load raises it: a literal
+  `require` or `import`, a `package.json` entry field, a file or preload a `node` script runs, or a
+  path into `node_modules/<package>`, which counts for that package without reading it. A file that
+  runtime code or an entry field loads counts as runtime code whatever its name, and so does a file
+  an npm script runs or preloads, except under the test scripts (`test`, `pretest`, `posttest`,
+  `test:*`) when no other script starts them. A script start (`npm`, `pnpm`, `yarn`, `node --run`)
+  the scan cannot prove, such as `npm run test:unit -w <name>` with a name it can't resolve, counts
+  the script it may start as runtime, with a warning. A `node` option or environment variable that
+  changes how node finds or loads code (`--preserve-symlinks`, `--preserve-symlinks-main`, `-C` or
+  `--conditions`, a type switch, policy, permission and snapshot options,
+  `NODE_PATH`, `NODE_PRESERVE_SYMLINKS` and `NODE_REPL_EXTERNAL_MODULE` set by a script or the env
+  file it names), or an option
+  the scan does not know, prints a warning and counts every script and test file as runtime code,
+  and a package they load by name for every installed copy of it. Every option and variable
+  `node --help` lists is in one of three classes (harmless, followed, cannot prove), and a test
+  fails when node lists one in none. A custom loader (`--loader`) is followed as a preload. A `#!`
+  line is read the way Linux runs it: on macOS, where the words after the interpreter are split
+  without `-S`, `#!/usr/bin/env node -r <package>` or a direct `node` path followed by spaced words
+  preloads that package, and the scan does not count it (a stated limit).
+  A `require`, `import` or recognised package name in a test file counts as loaded unless the
+  package is development-only for the project: the nearest `package.json` lists it only under
+  `devDependencies` and no production declaration reaches it. Any other command or `#!`
+  line the scan follows and cannot prove prints a warning and counts every script and test file in
+  the project as runtime code.
+  Nothing inside
+  `node_modules` or `.git` is read, so installing dependencies no longer changes a ranking. A path
+  named but not in the tree is a warning; something there that can't be read ranks findings not
+  shown loaded as `incomplete` (loaded), with the reason. A lockfile flag that isn't `true` or
+  `false` stops the scan with exit code 2 (GHSA-3hpw-xmwr-v8qh)
+- SBOM, `plan` and `fix`: a `file:` or link dependency on a local folder, which the scan checks
+  against advisories, was missing from the `--sbom` output, and `plan` and `fix` could propose
+  replacing it with a registry version. The SBOM now lists it, and `plan` and `fix` list it as a
+  local package they don't change (GHSA-3hpw-xmwr-v8qh)
+- Lockfiles and registry responses: malformed lockfile flags and registry responses with duplicate
+  keys now stop the scan with exit code 2. This covers a package `name` or `version` that is empty or
+  has characters outside printable ASCII, a folder path with invisible characters, a `bin` that
+  doesn't map command names to files, `workspaces` that aren't a list of patterns, and a key
+  repeated at any depth of a registry response (GHSA-3hpw-xmwr-v8qh)
+
+### Known issues
+- Known issue: a workspace or local folder whose name ends in `node_modules` and that holds a
+  package in a sub-folder (a lockfile path such as `x_node_modules/sub`) stops the scan with exit
+  code 2.
+- Known issue: a local folder package whose own `name` or `version` has characters outside
+  printable ASCII (for example an accented name) stops the scan with exit code 2; the folder's path
+  may use any visible characters.
 
 ## [1.3.0] - 2026-11-12
 
