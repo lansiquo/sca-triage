@@ -53,13 +53,68 @@ function declaredDeps(manifest) {
 }
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-function validateManifest(value, label) {
+
+// Text that decides what is scanned and under which name is held to one of two shapes (A-544, revision 2).
+// A package name (an installed copy's `name`, a dependency map key, the part of a lockfile key after each
+// node_modules/) and an installed copy's version have npm's own shape: printable ASCII (U+0021 to U+007E),
+// a name with an optional @scope/, not starting with "." or "_" (validate-npm-package-name: "name cannot
+// start with a period", "... with an underscore") and not "node_modules" or "favicon.ico". npm makes a name
+// over 214 characters only a warning for old packages, so a longer one is accepted. A folder (a lockfile
+// key before node_modules/, a `resolved` value) and a local folder's own name and version are text npm
+// copies as written: any character except the invisible ones, control and format characters and unpaired
+// surrogates. Decomposed accents (NFD, as macOS writes names) are visible text and are accepted.
+const VISIBLE = /^[\x21-\x7e]+$/;
+function packageName(value) {
+  const m = typeof value === 'string' && VISIBLE.test(value) ? /^(@[^/]+\/)?([^/]+)$/.exec(value) : null;
+  return Boolean(m) && !(m[1] ? m[2].startsWith('.') : /^[._@]/.test(m[2])) && !['node_modules', 'favicon.ico'].includes(value.toLowerCase());
+}
+const INVISIBLE = /[\p{Cc}\p{Cf}]|\p{Cs}/gu;
+const plainText = (value) => !/[\p{Cc}\p{Cf}]/u.test(value) && value.isWellFormed();
+const PLAIN = 'must be plain text (no control or format characters or unpaired surrogates)';
+// How a message shows lockfile text: each invisible character as a visible \uXXXX escape; `escaped` does
+// the same for every character outside printable ASCII.
+const shown = (text) => text.replace(INVISIBLE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const escaped = (text) => text.replace(/[^\x20-\x7e]/gu, (c) => {
+  const code = c.codePointAt(0);
+  return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, '0')}`;
+});
+
+// The `name` and `version` of a local folder that is not a workspace (a "file:" dependency, from its
+// package.json and its lockfile folder entry, or for a folder outside the project its lockfile entry only)
+// are advisory lookup keys, so each must be printable ASCII, U+0021 to U+007E (A-546). The one place a
+// space is allowed: ordinary spaces (U+0020) between other characters of the name ("My Lib", which npm
+// copies as written). A version has no spaces. An absent field is not checked here: the lookup then uses
+// the dependency's name, and an absent version gets the no-version warning.
+const LOCAL_NAME = /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/;
+function validateLookup(value, label) {
+  if (value.name !== undefined && !LOCAL_NAME.test(value.name)) {
+    throw new Error(`${label}: name "${escaped(value.name)}" must be printable ASCII (spaces allowed only between other characters)`);
+  }
+  if (value.version !== undefined && !VISIBLE.test(value.version)) {
+    throw new Error(`${label}: version "${escaped(value.version)}" must be printable ASCII with no spaces`);
+  }
+}
+
+// `kind` is 'root' (package.json and the lockfile's root entry, whose name and version no decision reads,
+// and which npm copies as written), 'folder' (a workspace, a local or outside folder) or 'installed'.
+function validateManifest(value, label, kind) {
   if (!object(value)) throw new Error(`${label} must be an object`);
   for (const [field] of MANIFEST_FIELDS) {
     if (value[field] === undefined) continue;
     if (!object(value[field]) || Object.values(value[field]).some((v) => typeof v !== 'string')) {
       throw new Error(`${label}.${field} must contain dependency specifications`);
     }
+    const bad = Object.keys(value[field]).find((name) => !packageName(name));
+    if (bad !== undefined) throw new Error(`${label}.${field}: ${shown(JSON.stringify(bad))} is not a package name (printable ASCII, as npm names packages)`);
+  }
+  for (const field of kind === 'root' ? [] : ['name', 'version']) {
+    const text = value[field];
+    if (text === undefined) continue;
+    if (typeof text !== 'string') throw new Error(`${label}: ${field} must be a string`);
+    if (kind === 'installed' && field === 'name' && !packageName(text)) throw new Error(`${label}: name must be a package name (printable ASCII, as npm names packages)`);
+    if (kind === 'installed' && field === 'version' && !VISIBLE.test(text)) throw new Error(`${label}: version must be printable ASCII with no spaces`);
+    if (kind === 'folder' && !text.trim()) throw new Error(`${label}: ${field} "${escaped(text)}" must not be blank`);
+    if (kind === 'folder' && !plainText(text)) throw new Error(`${label}: ${field} "${escaped(text)}" ${PLAIN}`);
   }
 }
 // Lockfile keys are relative POSIX paths. npm writes "../shared" for a file: dependency outside
@@ -74,12 +129,56 @@ function safePath(path) {
 }
 const outside = (path) => path === '..' || path.startsWith('../');
 
+// What npm writes as true or false, and as strings. Any other type is not a lockfile npm wrote, and
+// read as a truth value ("false" is true) a flag could rank a loaded package as development-only.
+// The same holds for every other field a decision reads: names, versions, folders and `resolved` (see
+// packageName and plainText), a bin that is not {command: file} (a script's node_modules/.bin/<command>
+// would lead to no copy), or workspaces that are not a list of patterns (a list or {packages: list}).
+const FLAGS = ['dev', 'optional', 'peer', 'devOptional', 'inBundle', 'link', 'extraneous'];
+const STRINGS = ['name', 'version', 'resolved'];
+const patterns = (value) => Array.isArray(value) && value.every((p) => typeof p === 'string');
+// A lockfile key is a folder ('' for the project root), then node_modules/<package name> once for each
+// installed copy it is inside: "packages/app/node_modules/@s/a/node_modules/b".
+function validateKey(path, label) {
+  const segs = path.split('/');
+  let i = segs.indexOf('node_modules');
+  if (!plainText(segs.slice(0, i === -1 ? segs.length : i).join('/'))) throw new Error(`${label}: folder ${PLAIN}`);
+  const copy = `${label}: path must be a folder, then node_modules/<package name> for each installed copy`;
+  // A folder whose name only contains "node_modules" ("x_node_modules/sub") is refused: this file and
+  // triage.js, fix.js and cyclonedx.js read any "node_modules/" in a key as an installed copy.
+  if (i === -1 && path.includes('node_modules/')) throw new Error(copy);
+  while (i !== -1 && i < segs.length) {
+    const end = i + (segs[i + 1]?.startsWith('@') ? 3 : 2);
+    if (segs[i] !== 'node_modules' || end > segs.length || !packageName(segs.slice(i + 1, end).join('/'))) throw new Error(copy);
+    i = end;
+  }
+}
+function validateEntry(entry, path) {
+  const label = `lockfile entry ${shown(path) || '(root)'}`;
+  validateKey(path, label);
+  validateManifest(entry, label, !path ? 'root' : path.includes('node_modules/') ? 'installed' : 'folder');
+  for (const field of FLAGS) {
+    if (entry[field] !== undefined && typeof entry[field] !== 'boolean') throw new Error(`${label}: ${field} must be true or false`);
+  }
+  for (const field of STRINGS) {
+    if (entry[field] !== undefined && typeof entry[field] !== 'string') throw new Error(`${label}: ${field} must be a string`);
+  }
+  if (entry.resolved !== undefined && !plainText(entry.resolved)) throw new Error(`${label}: resolved ${PLAIN}`);
+  if (entry.bin !== undefined && (!object(entry.bin) || Object.entries(entry.bin).some(([command, file]) =>
+    typeof file !== 'string' || !command || /[/\\]/.test(command) || !plainText(command)))) {
+    throw new Error(`${label}: bin must map command names to files`);
+  }
+  if (entry.workspaces !== undefined && !patterns(entry.workspaces) && !(object(entry.workspaces) && patterns(entry.workspaces.packages))) {
+    throw new Error(`${label}: workspaces must be a list of folder patterns`);
+  }
+}
+
 // Whether a folder is one of the project's npm workspaces ("packages/*", "apps/**", "!x").
 // A local folder that isn't (a "file:./lib" dependency) can't be installed into with
 // `npm install --workspace`.
 // Matching takes up to about pattern length x folder length steps, so both are capped.
 const MAX_WORKSPACE_TEXT = 8192;
-const preview = (text) => JSON.stringify(text.slice(0, 40)) + (text.length > 40 ? '...' : '');
+const preview = (text) => shown(JSON.stringify(text.slice(0, 40))) + (text.length > 40 ? '...' : '');
 function workspaceMatcher(pkg, lockRoot) {
   const declared = pkg.workspaces ?? lockRoot?.workspaces;
   const patterns = (Array.isArray(declared) ? declared : Array.isArray(declared?.packages) ? declared.packages : [])
@@ -179,7 +278,7 @@ export function loadProject(dir) {
   }
   const pkg = readJson(pkgPath);
   const lock = readJson(lockPath);
-  validateManifest(pkg, 'package.json');
+  validateManifest(pkg, 'package.json', 'root');
   if (!object(lock) || ![2, 3].includes(lock.lockfileVersion) || !object(lock.packages) || !object(lock.packages[''])) {
     throw new Error('package-lock.json must be a v2/v3 lockfile with a packages object and root entry; regenerate it with npm install --package-lock-only');
   }
@@ -190,8 +289,8 @@ export function loadProject(dir) {
   const unversioned = new Set();
   const warnings = [];
   for (const [path, entry] of Object.entries(lock.packages)) {
-    if (!safePath(path)) throw new Error(`unsupported lockfile path ${path}`);
-    validateManifest(entry, `lockfile entry ${path || '(root)'}`);
+    if (!safePath(path)) throw new Error(`unsupported lockfile path ${shown(path)}`);
+    validateEntry(entry, path);
     if (path.includes('node_modules/') && !entry.link && (typeof entry.version !== 'string' || !parse(entry.version))) {
       if (typeof entry.resolved !== 'string' || !NOT_REGISTRY.test(entry.resolved) || TARBALL.test(entry.resolved)) {
         throw new Error(`lockfile entry ${path} has an invalid or missing version`);
@@ -216,6 +315,7 @@ export function loadProject(dir) {
     // A file: dependency outside the project: its lockfile entry describes it, and it is not
     // a workspace (nothing is pinned in its manifest, and it isn't read from disk).
     if (outside(path)) {
+      validateLookup(entry, `lockfile entry ${shown(path)}`);
       manifestData.set(path, entry);
       continue;
     }
@@ -224,7 +324,12 @@ export function loadProject(dir) {
     const file = join(dir, path, 'package.json');
     if (!existsSync(file)) throw new Error(`missing local package manifest ${path}/package.json`);
     const manifest = readJson(file);
-    validateManifest(manifest, file);
+    validateManifest(manifest, file, 'folder');
+    // A workspace is never looked up (the linked-folder loop below skips it); any other local folder may be.
+    if (!isWorkspace(path)) {
+      validateLookup(manifest, shown(file));
+      validateLookup(entry, `lockfile entry ${shown(path)}`);
+    }
     manifestData.set(path, manifest);
     manifests.set(path, declaredDeps(manifest));
   }
@@ -255,6 +360,8 @@ export function loadProject(dir) {
       requiredEdges: [],
       dependencyPaths: [],
       declaredBy: [],
+      // The commands its bin installs in node_modules/.bin: a path there leads to this copy.
+      bins: entry.bin && typeof entry.bin === 'object' ? Object.keys(entry.bin) : [],
     };
     item.aliased = item.realName !== item.name;
     if (tarballMismatch(entry, item.realName)) {
@@ -272,6 +379,29 @@ export function loadProject(dir) {
     byPath.set(path, { path, name: manifest.name || path, version: manifest.version,
       dependsOn: [...declaredDeps(manifest).keys()], requires: {}, requiredBy: [], requiredSpecs: [], requiredEdges: [], declaredBy: [], dependencyPaths: [] });
   }
+  // A link to a folder that is not a workspace (a "file:" dependency) installs that folder under
+  // the dependency's name, so a name and version there stand in for a registry package: it is
+  // checked like one. Workspaces are the project's own packages, like the root. One with no
+  // usable version can't be checked and gets the warning an unversioned file dependency gets.
+  const linkedTargets = new Set();
+  for (const [path, entry] of Object.entries(lock.packages)) {
+    const target = entry.link && !entry.resolved.includes('node_modules/') ? byPath.get(entry.resolved) : undefined;
+    if (!target || !path.includes('node_modules/') || linkedTargets.has(target) || isWorkspace(entry.resolved)) continue;
+    linkedTargets.add(target);
+    const manifest = manifestData.get(entry.resolved);
+    if (typeof target.version !== 'string' || !parse(target.version)) {
+      warnings.push(`${path} links to ${entry.resolved}, which has no version, so it was not checked for advisories`);
+      continue;
+    }
+    const name = nameFromPath(path);
+    const realName = typeof manifest.name === 'string' && manifest.name ? manifest.name : name;
+    Object.assign(target, {
+      name, realName, owner: ownerOf(path), dev: entry.dev === true, optional: entry.optional === true, inBundle: false,
+      requires: Object.fromEntries(MANIFEST_FIELDS.slice().reverse().flatMap(([f]) => ownKeys(manifest[f]).map((n) => [n, manifest[f][n]]))),
+      aliased: realName !== name, topLevel: manifests.has(ownerOf(path)),
+    });
+    installs.push(target);
+  }
   // So do installed entries with no version: they aren't scanned, but what they depend on
   // is still reached through them.
   for (const path of unversioned) {
@@ -281,6 +411,7 @@ export function loadProject(dir) {
       requires: {}, requiredBy: [], requiredSpecs: [], requiredEdges: [], declaredBy: [], dependencyPaths: [] });
   }
   const links = new Map(Object.entries(lock.packages).filter(([, e]) => e.link).map(([path, e]) => [path, e.resolved]));
+  const listed = (path) => byPath.has(path) || links.has(path);
 
   // Resolve from an importing directory, including ordinary source subdirectories.
   function resolve(fromPath, depName) {
@@ -368,15 +499,19 @@ export function loadProject(dir) {
   // named by the installed (require-able) name.
   const reachedBy = new Map(); // path -> Set(direct dependency names)
   const tracedRoots = new Set();
+  // A copy a production, optional or peer declaration leads to is not development-only, whatever its
+  // lockfile dev flag says (prodReachable).
   for (const root of roots) {
     if (tracedRoots.has(root.path)) continue;
     tracedRoots.add(root.path);
+    const prod = root.declaredBy.some((d) => d.kind !== 'dev');
     const stack = [root];
     const seen = new Set();
     while (stack.length) {
       const cur = stack.pop();
       if (seen.has(cur.path)) continue;
       seen.add(cur.path);
+      if (prod) cur.prodReachable = true;
       if (!reachedBy.has(cur.path)) reachedBy.set(cur.path, new Set());
       reachedBy.get(cur.path).add(root.name);
       for (const d of cur.dependsOn) {
@@ -391,5 +526,13 @@ export function loadProject(dir) {
     item.via = [...(reachedBy.get(item.path) || [])].sort();
   }
 
-  return { dir, name: pkg.name || '(unnamed)', pkg, direct, workspaces, installs, byPath, resolveDependency: resolve, warnings };
+  // How the package.json in the project folder `owner` ('' for the root, or a lockfile-listed folder)
+  // declares `name`: 'prod' (dependencies, optionalDependencies or peerDependencies, with or without
+  // devDependencies too), 'dev' (only devDependencies) or 'absent'; undefined for a folder not listed here.
+  const declaration = (owner, name) => {
+    const deps = manifests.get(owner);
+    return deps === undefined ? undefined : !deps.has(name) ? 'absent' : deps.get(name) === 'dev' ? 'dev' : 'prod';
+  };
+
+  return { dir, name: pkg.name || '(unnamed)', pkg, direct, workspaces, installs, byPath, resolveDependency: resolve, listed, declaration, warnings };
 }

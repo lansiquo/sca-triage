@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { normalizeAdvisories, registryUrl, severityRank, fetchJson, retryDelay, fetchAdvisories, fetchVersions } from '../src/advisories.js';
 
 test('rejects advisory responses that are not the documented shape', () => {
@@ -128,11 +133,12 @@ test('severity lookup ignores Object.prototype names', () => {
   assert.equal(severityRank('__proto__'), 0);
 });
 
-// A local server that answers each request with the next scripted response.
+// A local server that answers each request with the next scripted response, or with what
+// `responses(req)` returns when it is a function.
 async function withServer(responses, fn) {
   let hits = 0;
   const server = createServer((req, res) => {
-    const r = responses[Math.min(hits, responses.length - 1)];
+    const r = typeof responses === 'function' ? responses(req) : responses[Math.min(hits, responses.length - 1)];
     hits += 1;
     if (r === 'drop') return req.socket.destroy();
     res.writeHead(r.status, { 'content-type': 'application/json', ...r.headers });
@@ -189,4 +195,75 @@ test('retry delays back off and are capped', () => {
   assert.equal(retryDelay(0, '0'), 0);
   assert.equal(retryDelay(0, '120'), 10_000);
   assert.equal(retryDelay(1, 'Wed, 21 Oct 2015 07:28:00 GMT'), 1500); // dates fall back to backoff
+});
+
+// sca-triage-Q4: JSON.parse keeps the last of two equal keys, so a registry answer could list a blocking
+// advisory and then an empty list for the same package, or "high" then "low", and the scan would pass.
+// A duplicate key at any depth of a registry response makes it malformed: the scan stops with exit code 2.
+const ADVISORY = '{"x":[{"id":1,"url":"https://example.invalid/advisory/G-test","title":"synthetic","severity":"high","vulnerable_versions":"*"}]}';
+const DUPLICATE_PACKAGE = '{"x":[{"id":1,"url":"https://example.invalid/advisory/G-test","title":"synthetic","severity":"high","vulnerable_versions":"*"}],"x":[]}';
+const DUPLICATE_SEVERITY = '{"x":[{"id":1,"url":"https://example.invalid/advisory/G-test","title":"synthetic","severity":"high","vulnerable_versions":"*","severity":"low"}]}';
+
+test('Q4: a registry response with a duplicate key stops the scan with exit code 2; a normal one ranks as before', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-triage-q4-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pkg = { name: 'app', version: '1.0.0', dependencies: { x: '1.0.0' } };
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg));
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': pkg, 'node_modules/x': { version: '1.0.0' } } }));
+  writeFileSync(join(dir, 'index.js'), "require('x');\n");
+  const cli = fileURLToPath(new URL('../bin/sca-triage.js', import.meta.url));
+  for (const [bulk, versions, code, out] of [
+    [ADVISORY, '{"versions":{"1.0.0":{}}}', 1, /^\[P1\] x@1\.0\.0 {2}HIGH/m],
+    [DUPLICATE_PACKAGE, '{"versions":{"1.0.0":{}}}', 2, /^sca-triage: POST \S+\/-\/npm\/v1\/security\/advisories\/bulk -> response is malformed: duplicate key "x"$/m],
+    [DUPLICATE_SEVERITY, '{"versions":{"1.0.0":{}}}', 2, /^sca-triage: POST \S+ -> response is malformed: duplicate key "severity"$/m],
+    [ADVISORY, '{"versions":{"1.0.0":{},"1.0.1":{}},"versions":{"1.0.0":{}}}', 2, /^sca-triage: GET \S+\/x -> response is malformed: duplicate key "versions"$/m],
+  ]) {
+    // The server answers from this process while the scan runs in a child; spawn never blocks it.
+    await withServer((req) => ({ status: 200, body: req.method === 'POST' ? bulk : versions }), async (url) => {
+      const r = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [cli, 'scan', dir], { env: { ...process.env, SCA_TRIAGE_REGISTRY: url } });
+        let text = '';
+        child.stdout.on('data', (d) => { text += d; }); child.stderr.on('data', (d) => { text += d; });
+        child.on('error', reject); child.on('close', (status) => resolve({ status, text }));
+      });
+      assert.equal(r.status, code, r.text); assert.match(r.text, out);
+    });
+  }
+});
+
+test('Q4: every registry response is checked for duplicate keys at any depth, in work bounded by its length', async (t) => {
+  const saved = process.env.SCA_TRIAGE_REGISTRY;
+  t.after(() => { if (saved === undefined) delete process.env.SCA_TRIAGE_REGISTRY; else process.env.SCA_TRIAGE_REGISTRY = saved; });
+  const answer = (body) => (fn) => withServer([{ status: 200, body }], async (url) => { process.env.SCA_TRIAGE_REGISTRY = url; return fn(); });
+  const advisories = (body) => answer(body)(() => fetchAdvisories([{ name: 'x', version: '1.0.0' }]));
+  const versions = (body) => answer(body)(() => fetchVersions('x'));
+  const one = (fields) => `{"x":[{"id":1,"url":"https://example.invalid/advisory/G-test","title":"synthetic","severity":"high","vulnerable_versions":"*",${fields}}]}`;
+  // Every field normalization reads, and a field it ignores: a duplicate is rejected wherever it is, since
+  // another reader of the same response could take the other value (rejecting is the safe default).
+  for (const [body, key] of [
+    [DUPLICATE_PACKAGE, 'x'], [DUPLICATE_SEVERITY, 'severity'],
+    ...['id', 'url', 'title', 'vulnerable_versions'].map((field) => [one(`"${field}":"other"`), field]),
+    [one('"cwe":[],"cwe":["CWE-79"]'), 'cwe'], [one('"cvss":{"score":9.8,"score":0}'), 'score'], [one('"cvss":{},"cvss":{"score":0}'), 'cvss'],
+    [one('"overview":"a","overview":"b"'), 'overview'], ['{"x":[],"\\u0078":[]}', 'x'],
+  ]) {
+    await assert.rejects(advisories(body), (err) => err.message.endsWith(`-> response is malformed: duplicate key "${key}"`), body);
+  }
+  for (const body of ['{"versions":{"1.0.0":{},"1.0.0":{"deprecated":"x"}}}', '{"versions":{"1.0.0":{}},"versions":{}}', '{"name":"x","name":"y","versions":{}}']) {
+    await assert.rejects(versions(body), /-> response is malformed: duplicate key "(1\.0\.0|versions|name)"$/, body);
+  }
+  // Equal keys in different objects, or a key equal to a value, are not duplicates.
+  const two = '{"x":[{"severity":"high","vulnerable_versions":"*","title":"severity"},{"severity":"low","vulnerable_versions":"<0"}],"y":[]}';
+  assert.deepEqual((await advisories(two)).x.map((a) => a.severity), ['high', 'low']);
+  assert.deepEqual(await versions('{"versions":{"1.0.0":{"dist":{"x":1}},"1.0.1":{"dist":{"x":1}}}}'), ['1.0.0', '1.0.1']);
+  // A 5 MB response is read in one pass; a duplicate at its very end is still found. Nesting stops at 64
+  // levels, so a deeply nested or unterminated response fails quickly instead of exhausting the stack.
+  const big = `{"x":[${Array.from({ length: 30000 }, (_, i) => `{"id":${i},"url":"https://example.invalid/advisory/G-${i}","title":"${'t'.repeat(100)}","severity":"low","vulnerable_versions":"<0"}`).join(',')}]`;
+  assert.ok(big.length > 5_000_000, String(big.length));
+  let start = performance.now();
+  assert.equal((await advisories(`${big}}`)).x.length, 30000);
+  await assert.rejects(advisories(`${big},"x":[]}`), /duplicate key "x"$/);
+  for (const body of [`{"x":${'['.repeat(200_000)}${']'.repeat(200_000)}}`, `{"x":${'['.repeat(200_000)}`, `{"x":[{"severity":"high`, `{"x":"${'\\'.repeat(5_000_001)}`]) {
+    await assert.rejects(advisories(body), /-> response is (malformed: nested more than 64 levels deep|not JSON)$/, body.slice(0, 20));
+  }
+  assert.ok(performance.now() - start < 10_000, `${Math.round(performance.now() - start)} ms`);
 });

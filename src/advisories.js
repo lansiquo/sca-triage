@@ -2,6 +2,8 @@
 // bulk advisory API (the same GitHub Advisory Database data `npm audit` uses),
 // and list published versions so we can pick the smallest safe upgrade.
 
+import { checkStructure } from './malicious.js';
+
 const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
 const SEVERITY_RANK = { info: 0, low: 1, moderate: 2, high: 3, critical: 4 };
 
@@ -55,7 +57,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Requests `path` below the `registry` address. Up to 3 attempts, each with a 30s timeout.
 // Network errors, timeouts, 429 and 5xx gateway errors are retried; other HTTP errors and
-// bad JSON fail at once.
+// bad JSON fail at once. JSON.parse keeps the last of two equal keys, so a response could list a
+// blocking advisory and then an empty list for the same package: the text is checked before it is
+// parsed, and a duplicate key at any depth, or nesting past 64 levels, makes it malformed.
 export async function fetchJson(registry, path, init, { attempts = 3, wait = sleep } = {}) {
   const url = `${registry}${path}`;
   const what = `${init?.method || 'GET'} ${registryLabel(registry)}${path}`;
@@ -78,10 +82,14 @@ export async function fetchJson(registry, path, init, { attempts = 3, wait = sle
       const tries = RETRY_STATUS.has(res.status) && attempts > 1 ? ` (after ${attempts} attempts)` : '';
       throw new Error(`${what} -> HTTP ${res.status}${tries}`);
     }
+    let source;
     try {
-      return await res.json();
-    } catch {
-      throw new Error(`${what} -> response is not JSON`);
+      source = await res.text();
+      checkStructure(source);
+      return JSON.parse(source);
+    } catch (err) {
+      const malformed = source !== undefined && !(err instanceof SyntaxError);
+      throw new Error(`${what} -> ${malformed ? `response is malformed: ${err.message}` : 'response is not JSON'}`);
     }
   }
 }

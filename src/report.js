@@ -6,6 +6,7 @@ const LEVEL_LABEL = {
   'via-imported': 'pulled in by an imported dependency',
   'test-only': 'test code only',
   'config-only': 'build config only',
+  incomplete: 'not ruled out: the scan could not read everything (see warnings)',
   'not-imported': 'not imported',
 };
 
@@ -58,6 +59,15 @@ export function formatBundled(findings) {
   return [
     "Bundled inside other packages (npm overrides can't change these; upgrade the package that bundles them):",
     ...[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([owner, copies]) => `  ${plain(owner)}: ${plain([...copies].sort().join(', '))}`),
+  ];
+}
+
+// Plan and fix output: vulnerable local packages ("file:" or link dependencies), which fix never changes.
+export function formatLocal(findings = []) {
+  if (!findings.length) return [];
+  return [
+    'Local packages (file: or link dependencies), not changed by fix; update them in their folder:',
+    ...findings.map((f) => `  ${plain(displayName(f))}@${plain(f.version)} in ${plain(f.path)}`),
   ];
 }
 
