@@ -254,7 +254,7 @@ Goal: `scan` writes a CycloneDX SBOM and a CycloneDX VEX file, and flags lockfil
 
 ### F-1.6 Seeded generated-input tests: the readers `scan` and `plan` use never crash or hang
 
-- Status: planned
+- Status: done
 - Owner: Needs owner (decided)
 - Why: `SECURITY.md:5` says the scanned project and registry responses are untrusted. An
   error the command throws ends in exit code 2 (`bin/sca-triage.js:209-216`), which
