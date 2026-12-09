@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -140,11 +140,12 @@ test('workspace patterns keep their meaning, and hostile ones cannot make the sc
     [['p*k*g*s/*'], ['pkgs/a', 'packages/b', 'pkg/d'], ['packages/b', 'pkgs/a']],
     [['a**b', 'x***'], ['ab', 'a/x/b', 'a/b/c', 'x', 'x/y/z'], ['a/x/b', 'ab', 'x', 'x/y/z']],
     [['l[ab]', 'v1.0', 'c+', 'pkg?'], ['la', 'l[ab]', 'v1x0', 'v1.0', 'c+', 'cc', 'pkgs'], ['c+', 'l[ab]', 'v1.0']],
-    // npm counts this folder too; the old regular expression's "**" stopped at a line break.
-    ...(process.platform === 'win32' ? [] : [[['packages/**'], ['packages/a\nb'], ['packages/a\nb']]]),
   ]) {
     assert.deepEqual(workspacesOf(patterns, folders).workspaces, expected, JSON.stringify(patterns));
   }
+  // A folder with a line break (npm counts it) was matched here; a control character in a folder now stops
+  // the scan before any pattern is matched (sca-triage-pr6-H1).
+  if (process.platform !== 'win32') assert.throws(() => workspacesOf(['packages/**'], ['packages/a\nb']), /folder must be plain text/);
 });
 
 test('peer dependencies are part of the dependency graph', async () => {
@@ -201,6 +202,168 @@ test('a bundled copy records the package whose tarball ships it', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// npm writes these flags as true or false and these fields as strings. Read as a truth value, "false"
+// is true, and a dependency the code loads could rank as development-only. Any other type stops the
+// scan (exit code 2), and no generated entry crashes it.
+test('lockfile flags must be true or false, and names, versions and resolved values strings', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-triage-flags-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(fixture('project'), dir, { recursive: true });
+  const base = readFileSync(join(dir, 'package-lock.json'), 'utf8');
+  const withEntry = (edit) => {
+    const lock = JSON.parse(base);
+    edit(lock.packages['node_modules/web-lib']);
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+  };
+  const wrong = ['false', 'true', '', 0, 1, null, [], {}];
+  for (const flag of ['dev', 'optional', 'peer', 'devOptional', 'inBundle', 'link', 'extraneous']) {
+    for (const value of flag === 'link' ? [false] : [true, false]) {
+      withEntry((e) => { e[flag] = value; });
+      assert.equal(loadProject(dir).installs.find((i) => i.name === 'web-lib').version, '2.0.0', `${flag}: ${value}`);
+    }
+    for (const value of wrong) {
+      withEntry((e) => { e[flag] = value; });
+      assert.throws(() => loadProject(dir), new RegExp(`^Error: lockfile entry node_modules/web-lib: ${flag} must be true or false$`), `${flag}: ${JSON.stringify(value)}`);
+    }
+  }
+  for (const field of ['name', 'version', 'resolved']) {
+    for (const value of [0, 1, true, false, null, [], {}]) {
+      withEntry((e) => { e[field] = value; });
+      assert.throws(() => loadProject(dir), new RegExp(`^Error: lockfile entry node_modules/web-lib: ${field} must be a string$`), `${field}: ${JSON.stringify(value)}`);
+    }
+  }
+  // sca-triage-Q3 and sca-triage-pr6-H1: an installed copy's name, a dependency map key and the package names
+  // in a lockfile key have npm's own shape (printable ASCII); its version is printable ASCII. A folder, a
+  // `resolved` value and a local folder's own name and version may be any text but control or format
+  // characters, unpaired surrogates and text Unicode NFC changes. A bin must map command names to files.
+  const NAME = 'name must be a package name (printable ASCII, as npm names packages)';
+  const PLAIN = 'must be plain text (no control or format characters or unpaired surrogates)';
+  // Messages show each invisible character as a visible \uXXXX escape, never raw.
+  const shown = (text) => text.replace(/[\p{Cc}\p{Cf}]|\p{Cs}/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  const stops = (message, what, path = 'node_modules/web-lib') => assert.throws(() => loadProject(dir), (err) => err.message === `lockfile entry ${shown(path)}: ${message}`
+    && !/[\p{Cc}\p{Cf}]/u.test(err.message) && err.message.isWellFormed(), what);
+  for (const [field, values, message] of [
+    ['name', ['', ' ', '\t', '\u200b', '\u0000', 'web lib', 'w\u00e9b-lib', '_web', '.web', '@s/.web', '@s/x/y', '@web', 'node_modules', 'Favicon.ico'], NAME],
+    ['version', ['', ' ', '2.0.0\u200b', '2.0.0 ', '\u0000', '\uff12.0.0'], 'version must be printable ASCII with no spaces'],
+    ['resolved', ['https://registry.npmjs.org/web-lib/-/web-lib-2.0.0.tgz\u200b', 'file:../cafe\u0301\u200d', 'git+https://example.invalid/\u202ex.git'], `resolved ${PLAIN}`],
+    ['bin', ['cli.js', ['cli.js'], null, 1, { tool: 1 }, { tool: null }, { '': 'cli.js' }, { 'a/b': 'cli.js' }, { 'to\u200bol': 'cli.js' }], 'bin must map command names to files'],
+  ]) {
+    for (const value of values) {
+      withEntry((e) => { e[field] = value; });
+      stops(message, `${field}: ${JSON.stringify(value)}`);
+    }
+  }
+  for (const name of ['Web.Lib-x_y~z', '@scope/web-lib', 'x'.repeat(215), 'web-lib']) {
+    withEntry((e) => { e.name = name; });
+    assert.equal(loadProject(dir).installs.find((i) => i.name === 'web-lib').realName, name);
+  }
+  withEntry((e) => { e.bin = { tool: 'cli.js', other: 'bin/other.js' }; });
+  assert.deepEqual(loadProject(dir).installs.find((i) => i.name === 'web-lib').bins, ['tool', 'other']);
+  const withLock = (edit) => {
+    const lock = JSON.parse(base);
+    edit(lock.packages, lock);
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+  };
+  // Keys: each package name after node_modules/ has npm's shape; the folder before it is plain text.
+  const COPY = 'path must be a folder, then node_modules/<package name> for each installed copy';
+  for (const [key, message] of [['node_modules/web-lib\u200b', COPY], ['node_modules/\u200b', COPY], ['node_modules/@s\u200b/x', COPY],
+    ['node_modules/web-lib/node_modules/\u202ex', COPY], ['node_modules/@s', COPY], ['node_modules/a/b', COPY], ['x_node_modules/web-lib', COPY],
+    ['packages/caf\u200b', `folder ${PLAIN}`], ['packages/a\u0000b', `folder ${PLAIN}`], ['packages/\u202eapp', `folder ${PLAIN}`],
+    ['packages/cafe\u0301\u200d', `folder ${PLAIN}`], ['packages/\ud800/node_modules/x', `folder ${PLAIN}`]]) {
+    withLock((packages) => { packages[key] = { version: '1.0.0' }; });
+    stops(message, key, key);
+  }
+  withLock((packages) => { packages['packages/\u202eapp'] = { version: '1.0.0' }; });
+  assert.throws(() => loadProject(dir), (err) => err.message.startsWith('lockfile entry packages/\\u202eapp: folder') && !err.message.includes('\u202e'));
+  withLock((packages) => { packages['node_modules/web-lib\u200b'] = { version: '1.0.0' }; });
+  assert.throws(() => loadProject(dir), (err) => err.message.startsWith('lockfile entry node_modules/web-lib\\u200b: path') && !err.message.includes('\u200b'));
+  // Dependency map keys are package names, in package-lock.json and package.json alike.
+  withLock((packages) => { packages['node_modules/web-lib'].dependencies['parser\u200b'] = '^1.0.0'; });
+  assert.throws(() => loadProject(dir), (err) => err.message === 'lockfile entry node_modules/web-lib.dependencies: "parser\\u200b" is not a package name (printable ASCII, as npm names packages)');
+  // A linked folder outside the project that is not a workspace is checked by its own name and version, so
+  // both are advisory lookup keys: printable ASCII, and the name may hold spaces between other characters
+  // ("My Lib", as npm copies it). A printable version that is not semver is skipped with a warning, as before.
+  // Invisible text or a blank name is refused first, as for any folder; each message shows the text escaped.
+  const LOOKUP_NAME = 'must be printable ASCII (spaces allowed only between other characters)';
+  const outside = (fields) => withLock((packages) => {
+    packages['node_modules/shared'] = { resolved: '../shared', link: true };
+    packages['../shared'] = { version: '1.0.0', ...fields };
+  });
+  for (const fields of [{ name: 'My Lib' }, { name: 'shared' }, { version: 'not-semver' }]) {
+    outside(fields);
+    assert.ok(loadProject(dir), JSON.stringify(fields));
+  }
+  for (const [fields, message] of [[{ name: 'caf\u00e9' }, `name "caf\\u00e9" ${LOOKUP_NAME}`], [{ name: 'cafe\u0301' }, `name "cafe\\u0301" ${LOOKUP_NAME}`],
+    [{ name: ' My Lib' }, `name " My Lib" ${LOOKUP_NAME}`], [{ name: 'x\u00a0' }, `name "x\\u00a0" ${LOOKUP_NAME}`],
+    [{ version: 'not a version' }, 'version "not a version" must be printable ASCII with no spaces'],
+    [{ version: '1.0.0\u2028' }, 'version "1.0.0\\u2028" must be printable ASCII with no spaces'],
+    [{ name: 'shared\u200b' }, `name "shared\\u200b" ${PLAIN}`], [{ name: ' ' }, 'name " " must not be blank'],
+    [{ version: '1.0.0\u0000' }, `version "1.0.0\\u0000" ${PLAIN}`], [{ name: 'cafe\u0301\u200d' }, `name "cafe\\u0301\\u200d" ${PLAIN}`]]) {
+    outside(fields);
+    stops(message, JSON.stringify(fields), '../shared');
+  }
+  // The root's name and version decide nothing (no advisory lookup, comparison or skip reads them).
+  for (const root of [{ name: 'My App' }, { name: 'app\u200b' }, { version: 'not a version' }, { name: '' }]) {
+    withLock((packages) => { Object.assign(packages[''], root); });
+    assert.ok(loadProject(dir), JSON.stringify(root));
+  }
+  const withRoot = (workspaces) => withLock((packages) => { packages[''].workspaces = workspaces; });
+  for (const value of ['packages/*', [1], ['packages/*', null], {}, { packages: 'packages/*' }, null, 1]) {
+    withRoot(value);
+    assert.throws(() => loadProject(dir), /^Error: lockfile entry \(root\): workspaces must be a list of folder patterns$/, JSON.stringify(value));
+  }
+  for (const value of [[], ['packages/*', '!packages/x'], { packages: ['packages/*'], nohoist: ['**/x'] }]) {
+    withRoot(value);
+    assert.equal(loadProject(dir).installs.find((i) => i.name === 'web-lib').version, '2.0.0', JSON.stringify(value));
+  }
+  // Generated entries: every combination of flag values, fields and links loads or stops with a
+  // message, never a TypeError.
+  let seed = 1;
+  const pick = (list) => list[(seed = (seed * 48271) % 2147483647) % list.length];
+  const values = [true, false, undefined, 'false', 0, null, {}, [], 'node_modules/web-lib', '', ' ', '\u200b', '\ud800', '..', 'src', 'node_modules/parser', { tool: 'cli.js' }];
+  for (let i = 0; i < 500; i++) {
+    withEntry((e) => {
+      for (const field of ['dev', 'optional', 'peer', 'devOptional', 'inBundle', 'link', 'extraneous', 'name', 'version', 'resolved', 'bin']) {
+        const value = pick(values);
+        if (value === undefined) delete e[field];
+        else e[field] = value;
+      }
+    });
+    try {
+      loadProject(dir);
+    } catch (err) {
+      assert.ok(!(err instanceof TypeError || err instanceof RangeError), `${err.stack}\n${readFileSync(join(dir, 'package-lock.json'), 'utf8')}`);
+    }
+  }
+});
+
+// A "file:" dependency installs its folder under the dependency's name, so its name and version
+// stand in for a registry package and are checked like one. Workspaces are the project's own packages.
+test('a linked file: folder is checked by its name and version; a workspace is not', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-triage-link-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = {
+    'package.json': { name: 'app', workspaces: ['packages/*'], dependencies: { a: 'file:./vendor/a', b: 'file:./vendor/b', ws: '*' } },
+    'vendor/a/package.json': { name: 'real-a', version: '1.2.3' },
+    'vendor/b/package.json': { name: 'b' },
+    'packages/ws/package.json': { name: 'ws', version: '4.5.6' },
+    'package-lock.json': { lockfileVersion: 3, packages: {
+      '': { name: 'app', dependencies: { a: 'file:./vendor/a', b: 'file:./vendor/b', ws: '*' } },
+      'node_modules/a': { resolved: 'vendor/a', link: true }, 'vendor/a': { name: 'real-a', version: '1.2.3' },
+      'node_modules/b': { resolved: 'vendor/b', link: true }, 'vendor/b': { name: 'b' },
+      'node_modules/ws': { resolved: 'packages/ws', link: true }, 'packages/ws': { name: 'ws', version: '4.5.6' },
+    } },
+  };
+  for (const [file, value] of Object.entries(files)) {
+    mkdirSync(join(dir, ...file.split('/').slice(0, -1)), { recursive: true });
+    writeFileSync(join(dir, ...file.split('/')), JSON.stringify(value));
+  }
+  const project = loadProject(dir);
+  assert.deepEqual(project.installs.map((i) => `${i.name}=${i.realName}@${i.version} ${i.path} direct=${i.direct}`), ['a=real-a@1.2.3 vendor/a direct=true']);
+  assert.equal(project.resolveDependency('src', 'a'), project.installs[0]);
+  assert.deepEqual(project.warnings, ['node_modules/b links to vendor/b, which has no version, so it was not checked for advisories']);
 });
 
 test('a project with an npm-shrinkwrap.json is refused, since npm installs from it instead of package-lock.json', () => {

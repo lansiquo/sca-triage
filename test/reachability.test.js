@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
-import { findImports, packageNameFromSpecifier, MAX_FILE_BYTES } from '../src/reachability.js';
+import { basename, dirname, join, relative, sep } from 'node:path';
+import { findImports, packageNameFromSpecifier, classify, MAX_FILE_BYTES } from '../src/reachability.js';
+import { NODE_OPTIONS, NODE_VARIABLES, nodeOption } from '../src/syntax.js';
 
 const REACH = fileURLToPath(new URL('./fixtures/reach', import.meta.url));
 
@@ -41,9 +43,10 @@ test('scans .vue, .svelte, .astro and extensionless node scripts', () => {
 });
 
 // Node runs a file as JavaScript when code requires it by path, wherever it is in the project and
-// whatever its extension (dist/entry.cjs, entry.txt), and an extensionless file when package.json
-// names it as main or bin, shebang or not. Ignored, a package that only such a file loads counted as
-// not imported. Files nothing points to, and files outside the project or in node_modules, stay unread.
+// whatever its extension (dist/entry.cjs, entry.txt), and a file package.json names as main or bin.
+// Ignored, a package that only such a file loads counted as not imported. A path into node_modules is
+// a load of that package, never read. Files nothing loads in a root build folder, extensionless files
+// without a node #! line nothing loads, and files outside the project stay unread.
 test('reads files that a scanned file loads by path, and extensionless files package.json names', (t) => {
   const outside = tempProject(t);
   writeFileSync(join(outside, 'secret'), "require('outside-pkg');\n");
@@ -83,6 +86,10 @@ test('reads files that a scanned file loads by path, and extensionless files pac
     'a.txt': "require('./b.txt');\nrequire('chain-a');\n",
     'b.txt': "require('./c.txt');\n",
     'c.txt': "require('./a.txt');\nrequire('chain-c');\n",
+    // A file: URL or an absolute path names a file too.
+    'by-url.mjs': `import(${JSON.stringify(pathToFileURL(join(dir, 'url.txt')).href)});\nimport(${JSON.stringify(join(dir, 'abs.txt'))});\nimport('file:///not/%2Flocal');\n`,
+    'url.txt': "require('from-file-url');\n",
+    'abs.txt': "require('from-absolute-path');\n",
   };
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(join(dir, ...name.split('/').slice(0, -1)), { recursive: true });
@@ -104,6 +111,7 @@ test('reads files that a scanned file loads by path, and extensionless files pac
   assert.equal(imports.has('unreferenced'), false);
   assert.equal(imports.has('outside-pkg'), false);
   assert.equal(imports.has('in-node-modules'), false);
+  assert.deepEqual(runtime('dep'), ['src/escape.js:4', 'src/escape.js:5']); // a path into node_modules/dep
   assert.deepEqual(runtime('case-a'), ['dist/entry.cjs:1']);
   assert.deepEqual(runtime('case-b'), ['entry.txt:1']);
   assert.deepEqual(runtime('from-build-js'), ['build/lib.js:1']);
@@ -112,7 +120,12 @@ test('reads files that a scanned file loads by path, and extensionless files pac
   assert.equal(imports.has('dist-unloaded'), false);
   assert.deepEqual(runtime('chain-a'), ['a.txt:2']);
   assert.deepEqual(runtime('chain-c'), ['c.txt:2']);
-  assert.deepEqual(imports.skipped, []);
+  assert.deepEqual(runtime('from-file-url'), ['url.txt:1']);
+  assert.deepEqual(runtime('from-absolute-path'), ['abs.txt:1']);
+  // A relative path or file: URL that resolves to no file (too long a name, an escaped "/") is a
+  // warning, and nothing is unreadable.
+  assert.deepEqual(imports.notFollowed.filter((u) => u.reason.endsWith('which resolves to no file')).map((u) => `${u.where} ${u.reason.slice(0, 22)}`), ['by-url.mjs loads file:///not/%2Fl', 'chain.js loads ./xxxxxxxxxxxxxx']);
+  assert.deepEqual(imports.unread, []);
 });
 
 // A file too large to read is reported, as for a file the walk reads.
@@ -121,12 +134,12 @@ test('reports a file too large to read when code loads it', (t) => {
   writeFileSync(join(dir, 'index.js'), "require('./big');\nrequire('./big.txt');\nrequire('./dist/big.cjs');\n");
   mkdirSync(join(dir, 'dist'));
   for (const name of ['big', 'big.txt', 'dist/big.cjs']) writeFileSync(join(dir, name), `require('vuln');\n${' '.repeat(MAX_FILE_BYTES)}`);
-  assert.deepEqual(findImports(dir).skipped, ['big', 'big.txt', 'dist/big.cjs']);
+  assert.deepEqual(findImports(dir).unread.map((u) => u.file).sort(), ['big', 'big.txt', 'dist/big.cjs']);
 });
 
 test('skips build output and test folders only at the top of the project', () => {
   const imports = findImports(REACH);
-  assert.equal(imports.has('in-root-build'), false); // build/ at the root is output
+  assert.equal(imports.has('in-root-build'), false); // build/ at the root is output, read only when something loads it
   assert.deepEqual(imports.get('in-src-build')?.runtime, ['src/build/helper.js:1']);
   assert.deepEqual(imports.get('in-src-spec')?.runtime, ['src/spec/router.js:1']); // runtime code, not a test
   assert.deepEqual(imports.get('in-root-test')?.test, ['test/a.js:1']);
@@ -151,16 +164,21 @@ test('does not follow symlinks out of the project or around a loop', (t) => {
   symlinkSync(dir, join(dir, 'src', 'loop'), 'dir');
   const imports = findImports(dir);
   assert.deepEqual([...imports.keys()], ['inside-pkg']);
+  // An alias to an installed package or to Git's folder contributes nothing, before and after its
+  // target exists: the walk admits a folder by its real path.
+  symlinkSync(join(dir, 'node_modules', 'tool'), join(dir, 'vendor'), 'dir');
+  symlinkSync(join(dir, '.git'), join(dir, 'git-alias'), 'dir');
+  assert.deepEqual([...findImports(dir).keys()], ['inside-pkg']);
+  mkdirSync(join(dir, 'node_modules', 'tool'), { recursive: true });
+  writeFileSync(join(dir, 'node_modules', 'tool', 'index.js'), "require('x');\n");
+  mkdirSync(join(dir, '.git'));
+  writeFileSync(join(dir, '.git', 'payload.js'), "require('x');\n");
+  assert.deepEqual([...findImports(dir).keys()], ['inside-pkg']);
 });
 
-// The scanner's work on one file, run on a string: the import finder of src/reachability.js,
-// loaded from its unchanged source with one export added, so that no file read or other file
-// system delay falls inside the timing below. (That module imports only Node built-ins, which a
-// data: URL module can load.)
-const reachabilitySource = readFileSync(new URL('../src/reachability.js', import.meta.url), 'utf8');
-const { specifiers, REGEX_AFTER_WORD } = await import(
-  `data:text/javascript;base64,${Buffer.from(`${reachabilitySource}\nexport { specifiers, REGEX_AFTER_WORD };\n`).toString('base64')}`
-);
+// The scanner's work on one file, run on a string: the import finder of src/syntax.js, which touches
+// no file system, so that no file read or other file system delay falls inside the timing below.
+import { specifiers, REGEX_AFTER_WORD } from '../src/syntax.js';
 
 // Linear work on 16 times the input takes 16 times as long, a growth exponent of 1 (16 = 16^1);
 // quadratic work (a ReDoS, or a rescan for every token) takes 256 times as long, an exponent of 2.
@@ -234,7 +252,7 @@ test('stays linear on hostile input (no ReDoS)', (t) => {
       mkdirSync(project);
       texts.forEach((text, copy) => writeFileSync(join(project, `${copy}-${name}`), text));
       const found = findImports(project);
-      assert.deepEqual(found.skipped, []);
+      assert.deepEqual(found.unread, []);
       assert.deepEqual([...found.keys()].sort(), [...scan(texts)].sort());
     }
     // Each timed run scans one side `repeat` times, the same count on both sides, so that every
@@ -561,7 +579,159 @@ test('files count by their real location, and files too large to read are report
   writeFileSync(join(dir, 'big.js'), `require('hidden');\n/*${'x'.repeat(2_000_000)}*/\n`);
   const imports = findImports(dir);
   assert.deepEqual(imports.get('vuln'), { runtime: ['src/index.js:1'], test: [], config: [] });
-  assert.deepEqual(imports.skipped, ['big.js']);
+  assert.deepEqual(imports.unread, [{ file: 'big.js', reason: 'not read (2 MB or larger)' }]);
+});
+
+// Reachability lowers priority only on what the scan read. Everything that is there and could not be
+// read is listed in `unread`, and while anything is, every copy it did not show loaded ranks
+// "incomplete", which counts as loaded. A folder it can't list, a package.json it can't parse and a file
+// too large to read are unread; a dangling link and a path that leads nowhere are not (Node can't load
+// them either): the second is a warning. A package folder package-lock.json does not list is never read.
+test('what the scan could not read is listed, and ranks every copy not shown loaded as incomplete', (t) => {
+  const dir = tempProject(t);
+  for (const [name, text] of Object.entries({
+    'index.js': "require('./lib');\nrequire('./locked/a.js');\nrequire('hidden');\nrequire('listed');\n",
+    'lib/package.json': '{ not json',
+    'locked/a.js': "require('read-by-path');\n",
+    'node_modules/hidden/index.js': "require('from-unlisted');\n",
+    'node_modules/listed/index.js': "require('from-listed');\n",
+  })) {
+    mkdirSync(join(dir, ...name.split('/').slice(0, -1)), { recursive: true });
+    writeFileSync(join(dir, ...name.split('/')), text);
+  }
+  symlinkSync(join(dir, 'gone.js'), join(dir, 'dangling.js'));
+  const listed = (path) => path === 'node_modules/listed';
+  const unlistable = process.platform !== 'win32' && process.getuid?.() !== 0;
+  if (unlistable) chmodSync(join(dir, 'locked'), 0o111); // files open by path, the folder can't be listed
+  let imports;
+  try {
+    imports = findImports(dir, { listed });
+  } finally {
+    chmodSync(join(dir, 'locked'), 0o755);
+  }
+  assert.deepEqual(imports.unread, [
+    ...(unlistable ? [{ file: 'locked', reason: 'folder not listed (EACCES)' }] : []),
+    { file: 'lib/package.json', reason: 'not read (not valid JSON)' },
+  ]);
+  assert.deepEqual(imports.notFollowed, [
+    { where: 'index.js', reason: 'loads ./lib, which resolves to no file' }, // no index file, and a main that can't be read
+    { where: 'index.js:3', reason: 'loads hidden from node_modules/hidden, which package-lock.json does not list, so its loads are not followed' },
+  ]);
+  assert.deepEqual(imports.get('read-by-path')?.runtime, ['locked/a.js:1']);
+  assert.equal(imports.has('from-unlisted'), false); // not in the lockfile: never read
+  assert.equal(imports.has('from-listed'), false); // in the lockfile, which describes what it loads
+
+  const reached = new Map([['node_modules/a', { level: 'imported', evidence: ['index.js:1'] }], ['node_modules/v', { level: 'via-imported', evidence: ['via a (index.js:1)'] }],
+    ['node_modules/t', { level: 'test-only', evidence: ['test/a.js:1'] }], ['node_modules/c', { level: 'config-only', evidence: ['vite.config.js:1'] }]]);
+  const level = (path) => classify({ path }, reached);
+  reached.unread = [];
+  assert.deepEqual(['a', 'v', 't', 'c', 'n'].map((p) => level(`node_modules/${p}`).level), ['imported', 'via-imported', 'test-only', 'config-only', 'not-imported']);
+  reached.unread = imports.unread;
+  assert.deepEqual(['a', 'v', 't', 'c', 'n'].map((p) => level(`node_modules/${p}`).level), ['imported', 'via-imported', 'incomplete', 'incomplete', 'incomplete']);
+  assert.deepEqual(level('node_modules/n').evidence, imports.unread.map((u) => `${u.file} ${u.reason}`));
+  // However much is unread, a finding lists three items and a count; the warnings list them all.
+  reached.unread = Array.from({ length: 100_000 }, (_, i) => ({ file: `f${i}.js`, reason: 'not read (2 MB or larger)' }));
+  assert.deepEqual(level('node_modules/n').evidence, ['f0.js not read (2 MB or larger)', 'f1.js not read (2 MB or larger)', 'f2.js not read (2 MB or larger)', '99997 more not read']);
+
+  // A script the scan can't split, that isn't text, or with a word known only at run time where it could
+  // name what runs, is unread; one it can follow is followed, quotes, folders and all.
+  const scripted = tempProject(t);
+  const scripts = {
+    expand: 'node $ENTRY', backquote: 'node `cat entry`', quoted: 'node "$(cat entry)"', unclosed: "node 'a.js", heredoc: 'node <<EOF', notText: 7,
+    afterValue: 'node -r ./a.js $SCRIPT', options: 'NODE_OPTIONS="$X" node a.js', mocha: 'mocha $FILES', cd: 'cd $DIR && node a.js',
+    plain: "cross-env A=1 node --import=./a.js 'b c.js' # node ./never.txt", literal: "echo '$HOME' && node \\\n ./d.js",
+    harmless: 'PORT=$PORT node --inspect a.js --port "$PORT" > $LOG 2>&1; echo $X; rm -rf $TMP',
+    folder: 'cd sub && node e.js', inline: "node -e \"require('inline-dep')\"", envFile: 'node --env-file=.env.local a.js', prefix: 'npm --prefix pkg run go',
+    big: 'cp assets/* out/',
+  };
+  writeFileSync(join(scripted, 'package.json'), JSON.stringify({ scripts }));
+  for (const name of ['a.js', 'b c.js', 'd.js', 'never.txt', 'sub/e.js', 'pkg/f.js', 'npmrc.js']) {
+    mkdirSync(join(scripted, dirname(name)), { recursive: true });
+    writeFileSync(join(scripted, name), `require('${basename(name)}-dep');\n`);
+  }
+  writeFileSync(join(scripted, '.env.local'), 'NODE_OPTIONS="--require ./sub/e.js"\n');
+  writeFileSync(join(scripted, 'pkg/package.json'), JSON.stringify({ scripts: { go: 'node f.js' } }));
+  writeFileSync(join(scripted, '.npmrc'), 'node-options=--require ./npmrc.js\n');
+  mkdirSync(join(scripted, 'assets'));
+  writeFileSync(join(scripted, 'assets/logo.png'), Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(MAX_FILE_BYTES)]));
+  writeFileSync(join(scripted, 'assets/app.js'), `require('web-lib');\n${' '.repeat(MAX_FILE_BYTES)}`);
+  const fromScripts = findImports(scripted);
+  assert.deepEqual(fromScripts.unread.map((u) => `${u.file} ${u.reason.replace(/ \(.*/, '')}`), [
+    'assets/app.js not read', // too large; logo.png, as large, starts with bytes JavaScript can't start with
+    'package.json scripts.expand not followed', 'package.json scripts.backquote not followed', 'package.json scripts.quoted not followed',
+    'package.json scripts.unclosed not followed', 'package.json scripts.heredoc not followed', 'package.json scripts.notText not read',
+    'package.json scripts.afterValue not followed', 'package.json scripts.options not followed', 'package.json scripts.cd not followed',
+  ]); // mocha $FILES: what mocha loads is not followed, so its words don't matter
+  for (const name of ['a.js', 'b c.js', 'd.js', 'e.js', 'f.js', 'npmrc.js']) assert.ok(fromScripts.has(`${name}-dep`), name);
+  assert.equal(fromScripts.has('never.txt-dep'), false); // named only in a comment
+  assert.deepEqual(fromScripts.get('inline-dep')?.runtime, ['package.json:1']);
+  writeFileSync(join(scripted, 'package.json'), JSON.stringify({ scripts: 'node a.js' }));
+  rmSync(join(scripted, '.npmrc'));
+  rmSync(join(scripted, 'assets'), { recursive: true });
+  assert.deepEqual(findImports(scripted).unread, [{ file: 'package.json', reason: 'scripts not read (not an object)' }]);
+  writeFileSync(join(scripted, '.npmrc'), 'script-shell=/bin/fish\n');
+  assert.deepEqual(findImports(scripted).unread.map((u) => u.file), ['package.json', '.npmrc']);
+});
+
+// Generated input: package.json fields of every type and deep nesting, deep folders and many names
+// that node_modules folders hold but the lockfile doesn't list (never read: each gets a warning). The
+// scan finishes, without a crash.
+test('generated package.json fields, folder trees and node_modules folders neither crash nor hang the scan', (t) => {
+  const dir = tempProject(t);
+  const deep = `${'{"c":'.repeat(100_000)}"web-lib"${'}'.repeat(100_000)}`; // too deep for JSON.stringify
+  const odd = [null, 1, true, [], {}, [1, 'x'], { a: null }, '', '#', './', 'node:fs', '../../../../etc', '\\x'];
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ main: odd, bin: odd, imports: { '#deep': 0, ...Object.fromEntries(odd.map((v, i) => [`#o${i}`, v])) } }).replace('"#deep":0', `"#deep":${deep}`));
+  const names = Array.from({ length: 2_000 }, (_, i) => `n${i}`);
+  writeFileSync(join(dir, 'index.js'), ['#deep', ...odd.map((_, i) => `#o${i}`), '#none', ...names, '@s/..', '..', 'a/../../b']
+    .map((s) => `require(${JSON.stringify(s)});`).join('\n'));
+  for (const name of names.slice(0, 500)) {
+    mkdirSync(join(dir, 'node_modules', name), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', name, 'index.js'), `require('from-${name}');\n`);
+  }
+  let folder = dir;
+  for (let i = 0; i < 200; i++) folder = join(folder, 'd');
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'x.js'), "require('n1');\n");
+  const started = Date.now();
+  const imports = findImports(dir, { listed: () => false });
+  assert.ok(Date.now() - started < 20_000);
+  assert.deepEqual(imports.get('web-lib')?.runtime, ['index.js:1']); // #deep; #none matches no entry
+  assert.equal(names.slice(0, 500).filter((n) => imports.has(`from-${n}`)).length, 0);
+  assert.equal(imports.notFollowed.filter((w) => /^loads n\d+ from node_modules\/n\d+, which package-lock.json does not list/.test(w.reason)).length, 500);
+  assert.deepEqual(imports.unread, []);
+  assert.ok(imports.notFollowed.some((w) => w.where === 'index.js' && w.reason === 'loads .., which resolves to no file')); // the folder above, which has no index file
+
+  // Generated scripts, patterns and globs: long, deeply quoted, many stars, globs over every folder.
+  const quoted = (depth) => (depth ? `bash -c ${JSON.stringify(quoted(depth - 1))}` : 'node d/d/x.js');
+  const pkg = {
+    scripts: { long: 'node '.repeat(20_000), deep: quoted(12), nested: quoted(4), globs: "x '**/*' '**/**/**/*.js' */*/*/* '[' '[]' '[z-a]' '{a,b' '?' /*" },
+    exports: { './*': './*', './s/*': `./${'*/'.repeat(16)}*` },
+    imports: { '#many': `./${'*'.repeat(40)}` },
+    workspaces: ['**', 'n*', ...odd.filter((v) => typeof v === 'string')],
+  };
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg));
+  const again = Date.now();
+  const generated = findImports(dir, { listed: () => false });
+  assert.ok(Date.now() - again < 20_000);
+  assert.ok(generated.get('n1')?.runtime.includes(`${'d/'.repeat(200)}x.js:1`)); // read by the exports pattern
+  assert.deepEqual(generated.unread.map((u) => u.reason.replace(/ \(.*/, '')), [
+    `target ./${'*/'.repeat(16)}* not expanded`, `target ./${'*'.repeat(40)} not expanded`, 'scripts.deep not followed',
+  ]);
+  for (const missing of ['scripts.long runs node, which resolves to no file', 'scripts.nested runs d/d/x.js, which resolves to no file', 'loads .., which resolves to no file']) {
+    assert.ok(generated.notFollowed.some((w) => w.reason === missing), missing);
+  }
+
+  // A tiny crafted glob or pattern against a near-miss name finishes at once: a child process with a
+  // short deadline scans it.
+  const stall = tempProject(t);
+  writeFileSync(join(stall, `${'a'.repeat(48)}.txt`), '');
+  writeFileSync(join(stall, 'package.json'), JSON.stringify({
+    scripts: { start: `node ${'a*'.repeat(12)}b`, braces: `node ${'{a,a*}'.repeat(12)}b` },
+    exports: { './x/*': `./${'*a'.repeat(16)}b` }, workspaces: [`${'a*'.repeat(12)}b`],
+  }));
+  const module = pathToFileURL(fileURLToPath(new URL('../src/reachability.js', import.meta.url))).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `import { findImports } from ${JSON.stringify(module)}; findImports(${JSON.stringify(stall)});`], { timeout: 5_000 });
+  assert.deepEqual([child.status, child.signal], [0, null], String(child.stderr));
 });
 
 test('reads the package name from an import specifier, and ignores URL-style and subpath imports', () => {
@@ -580,4 +750,54 @@ test('template interpolations and escaped specifiers retain nested and subsequen
     "require('br\\u{61}ced'); require('oct\\141l'); require('cr\\\r\nlf');\n");
   const imports = findImports(dir);
   for (const name of ['inside', 'deep', 'after', 'escaped', 'braced', 'octal', 'crlf']) assert.ok(imports.has(name), name);
+});
+
+// node's options come from node's own help (Node 24.22.1, 22.23.5 and 20.20.2 list these): every option
+// that names code to load or a script to start is in the reader's table with what it loads, and every
+// option and environment variable the running node lists is in one of the table's three classes (A-541):
+// (a) harmless, (b) names code the reader follows, (c) changes how or where node finds or loads code and
+// cannot be proved. The test reads the classes from the table itself. An option no node version listed
+// when the table was written (a newer node's) has no entry, and the reader treats it as (c).
+test('every node option that loads code or starts a script is in the reader\'s option table', () => {
+  const loads = {
+    '-r': 'preload', '--require': 'preload', '--import': 'preload', '--loader': 'preload', '--experimental-loader': 'preload',
+    '--test-global-setup': 'preload', '--test-reporter': 'preload', '--run': 'run', '-e': 'eval', '--eval': 'eval', '-p': 'eval', '--print': 'eval',
+    '--env-file': 'env-file', '--env-file-if-exists': 'env-file', '--experimental-config-file': 'config', '--build-snapshot-config': 'config',
+    '--experimental-default-config-file': 'default-config', '--snapshot-blob': 'blob', '--experimental-package-map': 'blob',
+    '--experimental-policy': 'blob', '--test': 'test', '--entry-url': 'url',
+  };
+  for (const [option, kind] of Object.entries(loads)) assert.equal(NODE_OPTIONS.get(option)?.loads, kind, option);
+  for (const spelling of ['--require=./a.js', '--run=x', '--experimental_loader=x', '--test-reporter=./r.js']) assert.ok(nodeOption(spelling).entry?.loads, spelling);
+  const help = spawnSync(process.execPath, ['--help'], { encoding: 'utf8' }).stdout;
+  const listed = [...help.matchAll(/^ {2}(-\S.*?)(?: {2,}|$)/gm)].flatMap(([, names]) => names.split(/,\s*/))
+    .map((name) => name.replace(/[=[ ].*$/, '')).filter((name) => name.startsWith('-') && name !== '-' && name !== '--');
+  assert.ok(listed.length > 100, `${listed.length} options read from node --help`);
+  assert.deepEqual(listed.filter((option) => !nodeOption(option).entry), []);
+  const CLASSES = ['a', 'b', 'c'];
+  assert.deepEqual(listed.filter((option) => !CLASSES.includes(nodeOption(option).entry?.class)), [], 'every option node --help lists is in one class');
+  for (const [option, entry] of NODE_OPTIONS) {
+    assert.ok(CLASSES.includes(entry.class) && entry.reason, option);
+    if (entry.class === 'b') assert.ok(entry.loads, `${option}: (b) names code the reader follows`);
+  }
+  const variables = [...help.slice(help.indexOf('\nEnvironment variables:')).matchAll(/^([A-Z][A-Z0-9_]*)(?=\s|$)/gm)].map(([, name]) => name);
+  assert.ok(variables.length > 10, `${variables.length} environment variables read from node --help`);
+  assert.deepEqual(variables.filter((name) => !CLASSES.includes(NODE_VARIABLES.get(name)?.class)), [], 'every environment variable node --help lists is in one class');
+  // What must be (c): symbolic links, conditions, type switches, policy and permission, snapshots and
+  // single executables, and NODE_PATH. NODE_OPTIONS is read (b). A custom loader is followed as a
+  // preload (b), and --experimental-vm-modules is harmless (a) (A-543).
+  for (const option of ['--preserve-symlinks', '--preserve-symlinks-main', '-C', '--conditions', '--experimental-default-type',
+    '--experimental-specifier-resolution', '--experimental-detect-module', '--experimental-require-module', '--require-module', '--input-type', '--experimental-policy', '--policy-integrity',
+    '--experimental-package-map', '--permission', '--experimental-permission', '--allow-fs-read', '--snapshot-blob', '--build-snapshot', '--experimental-sea-config']) {
+    assert.equal(nodeOption(option).entry?.class, 'c', option);
+  }
+  assert.equal(nodeOption('--no-preserve-symlinks').entry?.class, 'c');
+  for (const option of ['--loader', '--experimental-loader']) assert.deepEqual([nodeOption(option).entry?.class, nodeOption(option).entry?.loads], ['b', 'preload'], option);
+  assert.equal(nodeOption('--experimental-vm-modules').entry?.class, 'a');
+  assert.equal(NODE_VARIABLES.get('NODE_PATH')?.class, 'c');
+  assert.equal(NODE_VARIABLES.get('NODE_PRESERVE_SYMLINKS')?.class, 'c');
+  assert.equal(NODE_VARIABLES.get('NODE_OPTIONS')?.class, 'b');
+  for (const option of ['--max-old-space-size', '--enable-source-maps', '--inspect', '--no-warnings']) assert.equal(nodeOption(option).entry?.class, 'a', option);
+  // An invented option, as a newer node could add: in no class, so the reader treats it as (c).
+  assert.equal(nodeOption('--zzz-invented-option').entry, undefined);
+  assert.equal(nodeOption('--zzz-invented-option').class, 'c');
 });
