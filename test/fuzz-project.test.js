@@ -70,7 +70,7 @@ for (const klass of READERS.loadProject) {
       prepare: (rng) => {
         const own = tempDir('sca-fuzz-load-');
         writeProject(own.dir, projectCase(rng, klass));
-        return { args: ['scan', own.dir, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
+        return { args: ['scan', '.', '--json'], cwd: own.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
       },
     });
   });
@@ -162,7 +162,7 @@ for (const klass of READERS.findImports) {
       prepare: (rng, i) => {
         const own = tempDir('sca-fuzz-src-');
         writeProject(own.dir, { ...SIMPLE, ...sourceCase(rng, i, klass), 'package.json': SIMPLE['package.json'] });
-        return { args: ['scan', own.dir, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
+        return { args: ['scan', '.', '--json'], cwd: own.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
       },
     });
   });

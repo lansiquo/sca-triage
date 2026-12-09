@@ -50,7 +50,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refused when `latest` cannot be read. The workflow then moves the `v1` tag to the release, only
   forwards and only for 1.x versions; if GitHub refuses that push, the job fails and prints the
   command that moves `v1` by hand. [W-sca-triage-11]
-- **Generated-input tests for the readers of untrusted input.** `npm test` now runs seeded generated inputs through the command line, `SCA_TRIAGE_REGISTRY`, `package.json`, `package-lock.json` and workspace manifests, source files, registry responses and `Retry-After`, malicious-package advisory files, and version strings, and fails if a reader crashes or takes over 10 seconds, except one known stack overflow kept as a todo test; `SCA_TRIAGE_FUZZ_SEED` changes the seed (see CONTRIBUTING.md). The tool itself is unchanged. [F-1.6]
+- **Generated-input tests for the readers of untrusted input.** `npm test` now runs seeded generated inputs through the command line, `SCA_TRIAGE_REGISTRY`, `package.json`, `package-lock.json` and workspace manifests, source files, registry responses and `Retry-After`, malicious-package advisory files, and version strings, and fails if a reader crashes or takes over 10 seconds; `SCA_TRIAGE_FUZZ_SEED` changes the seed (see CONTRIBUTING.md). The tool itself is unchanged. [F-1.6]
 
 ### Fixed
 - `scan` now rejects output options that name the same file through a symbolic or hard link,

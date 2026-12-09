@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { loadMaliciousAdvisories, matchMalicious, MAX_ADVISORY_BYTES } from '../src/malicious.js';
 import { compare, parse, satisfies } from '../src/semver.js';
 import {
-  FIXTURE_PROJECT, MAX_OVERSIZE, READERS, WRONG_TYPES, assertCovered, damage, lookalike, mutateJson, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir,
+  FIXTURE_PROJECT, PROJECT_ARG, MAX_OVERSIZE, READERS, WRONG_TYPES, assertCovered, damage, lookalike, mutateJson, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir,
 } from './fuzz-helper.js';
 
 const work = tempDir();
@@ -95,9 +95,9 @@ for (const klass of READERS.malicious) {
       reader: 'malicious',
       klass,
       prepare: (rng, i) => {
-        const own = tempDir('sca-fuzz-mal-');
+        const own = tempDir('sca-fuzz-mal-', { project: true });
         writeAdvisories(join(own.dir, 'advisories'), advisoryCase(rng, i, klass));
-        return { args: ['scan', FIXTURE_PROJECT, '--json', '--malicious-advisories', 'advisories'], cwd: own.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
+        return { args: ['scan', PROJECT_ARG, '--json', '--malicious-advisories', 'advisories'], cwd: own.dir, env: { SCA_TRIAGE_REGISTRY: registry.url }, cleanup: own.remove };
       },
     });
   });
@@ -157,7 +157,7 @@ for (const [klass, gen] of Object.entries(SEMVER_CLASSES)) {
           if (req.method !== 'POST') return res.end(JSON.stringify({ versions: { '1.0.0': {}, '1.0.1': {}, [typeof version === 'string' ? version : 'x']: {} } }));
           res.end(JSON.stringify({ parser: [{ id: 1, url: 'https://github.com/advisories/GHSA-test', title: 't', severity: 'high', vulnerable_versions: typeof range === 'string' ? range : '*' }] }));
         });
-        return { args: ['scan', own.dir, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: server.url }, cleanup: async () => { await server.close(); own.remove(); } };
+        return { args: ['scan', '.', '--json'], cwd: own.dir, env: { SCA_TRIAGE_REGISTRY: server.url }, cleanup: async () => { await server.close(); own.remove(); } };
       },
     });
   });

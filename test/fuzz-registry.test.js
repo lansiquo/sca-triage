@@ -5,10 +5,10 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fetchAdvisories, fetchJson, fetchVersions, normalizeAdvisories, retryDelay } from '../src/advisories.js';
 import {
-  FIXTURE_PROJECT, READERS, assertCovered, damage, lookalike, mutateJson, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir, WRONG_TYPES, MAX_OVERSIZE,
+  PROJECT_ARG, READERS, assertCovered, childVerdict, runCli, damage, lookalike, mutateJson, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir, WRONG_TYPES, MAX_OVERSIZE,
 } from './fuzz-helper.js';
 
-const work = tempDir();
+const work = tempDir('sca-fuzz-', { project: true });
 const registry = await startServer(quietRegistry);
 const originalFetch = globalThis.fetch;
 const originalRegistry = process.env.SCA_TRIAGE_REGISTRY;
@@ -26,11 +26,6 @@ const ADVISORIES = {
   'web-lib': [{ id: 1, url: 'https://github.com/advisories/GHSA-test-0001', title: 'test', severity: 'high', vulnerable_versions: '<2.0.1', cwe: ['CWE-79'], cvss: { score: 7.5 } }],
   'other-lib': [{ id: 2, url: 'https://github.com/advisories/GHSA-test-0002', title: 'test two', severity: 'low', vulnerable_versions: '>=1.0.0 <1.2.6' }],
 };
-// normalizeAdvisories reads an advisory's "url" and "id" with String(), which overflows the stack
-// on a deeply nested array (a known finding, reported to the owner; see the todo test below).
-// The nested class therefore leaves those two fields out of the document it changes.
-const withoutIdAndUrl = (advisories) => Object.fromEntries(Object.entries(advisories).map(([name, list]) => [name, list.map(({ id, url, ...rest }) => rest)]));
-const advisoryBase = (klass) => (klass === 'nested' ? withoutIdAndUrl(ADVISORIES) : ADVISORIES);
 const VERSIONS = { name: 'web-lib', 'dist-tags': { latest: '2.0.1' }, versions: { '2.0.0': {}, '2.0.1': { dist: {} }, '3.0.0-beta.1': {} } };
 
 // ---- status and body --------------------------------------------------------------------------
@@ -38,8 +33,8 @@ const VERSIONS = { name: 'web-lib', 'dist-tags': { latest: '2.0.1' }, versions: 
 const STATUSES = [200, 200, 200, 200, 200, 201, 203, 206, 204, 301, 400, 404, 429, 500, 502, 503, 504];
 
 // A response the registry might send: a status and a body, a mutated advisory or versions document.
-function responseCase(rng, klass, kind = rng.pick(['advisories', 'versions']), advisories = ADVISORIES) {
-  const base = kind === 'advisories' ? advisories : VERSIONS;
+function responseCase(rng, klass, kind = rng.pick(['advisories', 'versions'])) {
+  const base = kind === 'advisories' ? ADVISORIES : VERSIONS;
   const status = rng.chance(0.6) ? 200 : rng.pick(STATUSES);
   const body = rng.chance(0.1) ? rng.pick(['', ' ', 'null', 'not json', '<html>502</html>', '﻿{}', '[]', '{}']) : mutateJson(rng, base, klass);
   return { kind, status, body: [204, 205, 304].includes(status) ? null : body };
@@ -74,7 +69,7 @@ for (const klass of READERS.registryResponse) {
     await runCases({
       reader: 'registryResponse',
       klass,
-      gen: (rng) => responseCase(rng, klass, undefined, advisoryBase(klass)),
+      gen: (rng) => responseCase(rng, klass),
       run: (c) => (RETRY_STATUS.includes(c.status) ? readResponse(c) : readAsTriage(c)),
       check: (value) => assert.ok(value !== undefined, 'returned nothing'),
     });
@@ -84,7 +79,7 @@ for (const klass of READERS.registryResponse) {
       prepare: async (rng) => {
         // The advisory request gets one generated response; the version requests get another.
         const plain = { status: 200, body: JSON.stringify(ADVISORIES) };
-        const advisories = rng.chance(0.4) ? plain : responseCase(rng, klass, 'advisories', advisoryBase(klass));
+        const advisories = rng.chance(0.4) ? plain : responseCase(rng, klass, 'advisories');
         const versions = responseCase(rng, klass, 'versions');
         const server = await startServer((req, res) => {
           const sent = req.method === 'POST' ? advisories : versions;
@@ -92,20 +87,33 @@ for (const klass of READERS.registryResponse) {
           res.setHeader('retry-after', '0');
           res.end(sent.body ?? undefined);
         });
-        return { args: ['scan', FIXTURE_PROJECT, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: server.url }, cleanup: server.close };
+        return { args: ['scan', PROJECT_ARG, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: server.url }, cleanup: server.close };
       },
     });
   });
 }
 
-// Finding (reported to the owner, not fixed here): seed 1, case 140 of the nested class overflows the
-// stack in normalizeAdvisories. It stays a todo test: it fails today, and passes once the reader is fixed.
-test('registry response: a deeply nested advisory "url" or "id" is refused without overflowing the stack', { todo: 'known finding: stack overflow in normalizeAdvisories' }, async () => {
+// A response nested deeper than 64 levels is refused by fetchJson before normalizeAdvisories reads it
+// (seed 1, case 140 of the nested class is one): `scan` exits 2 and names the limit.
+test('registry response: a deeply nested advisory "url" or "id" is refused cleanly, and `scan` exits 2', async () => {
   await runCases({
     reader: 'registryResponse', klass: 'nested', seed: 1, n: 141, record: false,
     gen: (rng) => responseCase(rng, 'nested'),
     run: (c) => (RETRY_STATUS.includes(c.status) ? readResponse(c) : readAsTriage(c)),
   });
+  const deep = (depth) => `${'['.repeat(depth)}${']'.repeat(depth)}`;
+  const server = await startServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(req.method === 'POST' ? `{"web-lib":[{"id":${deep(100_000)},"url":${deep(100_000)},"title":"t","severity":"high","vulnerable_versions":"<9.9.9"}]}` : '{"versions":{"1.0.0":{}}}');
+  });
+  try {
+    const r = await runCli(['scan', PROJECT_ARG, '--json'], { cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: server.url } });
+    assert.equal(childVerdict(r), null);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /nested more than 64 levels deep/);
+  } finally {
+    await server.close();
+  }
 });
 
 test('registry response: every class that applies has its cases', () => assertCovered(['registryResponse']));
@@ -167,7 +175,7 @@ for (const [klass, gen] of Object.entries(RETRY_CLASSES)) {
           try { res.setHeader('retry-after', value); } catch { /* not sendable: no header */ }
           res.end();
         });
-        return { args: ['scan', FIXTURE_PROJECT, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: server.url }, cleanup: server.close };
+        return { args: ['scan', PROJECT_ARG, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: server.url }, cleanup: server.close };
       },
     });
   });

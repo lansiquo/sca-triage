@@ -115,7 +115,7 @@ test('CONTRIBUTING.md states the seed, the variable, the failure format and the 
   assert.ok(doc.includes(`at least ${MIN_CHILD_CASES} of them run as \`scan\``));
   assert.ok(doc.includes(`within ${CASE_BOUND_MS / 1000} seconds`));
   assert.ok(doc.includes(`killed at ${CASE_BOUND_MS / 1000} seconds`));
-  assert.ok(readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8').includes('kept as a todo test; `SCA_TRIAGE_FUZZ_SEED`'));
+  assert.ok(readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8').includes('takes over 10 seconds; `SCA_TRIAGE_FUZZ_SEED`'));
 });
 
 test('a child process still running at the bound is killed and reported', async () => {

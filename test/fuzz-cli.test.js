@@ -6,12 +6,13 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { registryUrl } from '../src/advisories.js';
 import {
-  READERS, FIXTURE_PROJECT, MAX_OVERSIZE, assertCovered, fuzzSeed, makeRng, PATH_OPTIONS, pathsOutside, damage, lookalike, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir, WRONG_TYPES,
+  READERS, PROJECT_ARG, MAX_OVERSIZE, assertCovered, fuzzSeed, makeRng, PATH_OPTIONS, pathsOutside, damage, lookalike, quietRegistry, repeatTo, runCases, runChildCases, startServer, tempDir, WRONG_TYPES,
 } from './fuzz-helper.js';
 
-const work = tempDir();
-// Every file of the fixture project, which the cases only read.
-const fixtureFiles = () => JSON.stringify(readdirSync(FIXTURE_PROJECT, { withFileTypes: true, recursive: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((f) => [f, readFileSync(f, 'utf8')]));
+const work = tempDir('sca-fuzz-', { project: true });
+// Every file of the project copy in the temporary folder, which the cases only read.
+const COPY = join(work.dir, PROJECT_ARG);
+const fixtureFiles = () => JSON.stringify(readdirSync(COPY, { withFileTypes: true, recursive: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath ?? e.path, e.name)).sort().map((f) => [f, readFileSync(f, 'utf8')]));
 const fixtureBefore = fixtureFiles();
 const registry = await startServer(quietRegistry);
 after(async () => {
@@ -42,7 +43,7 @@ const MAX_TOTAL = process.platform === 'win32' ? 24_000 : 600_000;
 // child runs in the test's temporary folder, so every one is inside it.
 function validArgs(rng) {
   const command = rng.pick(['scan', 'plan']);
-  const args = [command, rng.chance(0.8) ? FIXTURE_PROJECT : '.'];
+  const args = [command, rng.chance(0.8) ? PROJECT_ARG : '.'];
   for (const option of rng.chance(0.3) ? [] : (command === 'scan' ? SCAN_OPTIONS : PLAN_OPTIONS)) {
     if (!rng.chance(0.4)) continue;
     if (FLAGS.includes(option)) args.push(option);
@@ -74,12 +75,12 @@ const CLI_CLASSES = {
   },
   'wrong-type'(rng) {
     const args = validArgs(rng);
-    const value = () => text(rng.pick([...WRONG_TYPES, '5', '[]', '{}', 'null', 'true', '1e3', '-1', '.', 'package.json', FIXTURE_PROJECT, join(FIXTURE_PROJECT, 'package.json')]));
+    const value = () => text(rng.pick([...WRONG_TYPES, '5', '[]', '{}', 'null', 'true', '1e3', '-1', '.', 'package.json', PROJECT_ARG, join(PROJECT_ARG, 'package.json')]));
     switch (rng.int(5)) {
       case 0: args.push(rng.pick(['--fail-on', '--min-priority']), value()); break;
       case 1: args.push(rng.pick(['--markdown', '--sbom', '--vex']), rng.pick(['.', 'missing/dir/out.json', 'advisories/'])); break; // a folder, or a folder that is not there
       case 2: args.push('--malicious-advisories', rng.pick(['package.json', '.', 'missing'])); break;
-      case 3: args[1] = rng.pick([join(FIXTURE_PROJECT, 'package.json'), 'package.json', value()]); break;
+      case 3: args[1] = rng.pick([join(PROJECT_ARG, 'package.json'), 'package.json', value()]); break;
       default: args.push(rng.pick(FLAGS), value()); break; // a flag given a value
     }
     return args;
@@ -111,18 +112,18 @@ const CLI_CLASSES = {
   },
 };
 
-// The generated list is never `fix` (no argument is exactly "fix"), and a path option whose value
-// would leave the temporary folder (a mutation can move the fixture path into its place) gets a
-// name inside it instead.
+// The generated list is never `fix` (no argument is exactly "fix"), and every path in it, an
+// output option's value or the project path, stays inside the temporary folder: one that would
+// leave it (a mutation can move an absolute path into its place) is made relative to the folder.
 function confine(args) {
   const out = args.map((a) => (a === 'fix' ? 'fixx' : a));
-  out.forEach((a, i) => {
+  return out.map((a, i) => {
+    if (i === 0 || !pathsOutside([out[0], a], work.dir).length) return a;
     const eq = PATH_OPTIONS.find((o) => a.startsWith(`${o}=`));
-    const k = eq ? i : (PATH_OPTIONS.includes(a) ? i + 1 : -1);
-    if (k < 0 || k >= out.length || !pathsOutside(eq ? [a] : [a, out[k]], work.dir).length) return;
-    out[k] = eq ? `${eq}=moved.out` : 'moved.out';
+    if (eq) return `${eq}=moved.out`;
+    const inside = `./${a.replace(/^[/\\]+/, '').replaceAll('..', '__')}`;
+    return pathsOutside([out[0], inside], work.dir).length ? 'moved.out' : inside;
   });
-  return out;
 }
 
 for (const [klass, gen] of Object.entries(CLI_CLASSES)) {
@@ -136,7 +137,7 @@ for (const [klass, gen] of Object.entries(CLI_CLASSES)) {
   });
 }
 
-test('command line: no generated path option, in any class, resolves outside the temporary folder (default seed and two others)', () => {
+test('command line: no generated path, the project path included, resolves outside the temporary folder (default seed and two others)', () => {
   for (const seed of [fuzzSeed(), 1, 424242]) {
     for (const [klass, gen] of Object.entries(CLI_CLASSES)) {
       for (let i = 0; i < 200; i++) {
@@ -153,9 +154,13 @@ test('command line: the path check reports a path outside the folder', () => {
   assert.deepEqual(pathsOutside(['scan', '.', '--vex=/etc/x'], cwd), ['/etc/x']);
   assert.deepEqual(pathsOutside(['scan', '.', '--malicious-advisories', '../a'], cwd), ['../a']);
   assert.deepEqual(pathsOutside(['scan', '.', '--sbom', './///', '--markdown', 'out.md'], cwd), []);
+  // The positional project path counts too.
+  assert.deepEqual(pathsOutside(['scan', '/'], cwd), ['/']);
+  assert.deepEqual(pathsOutside(['plan', '../elsewhere', '--json'], cwd), ['../elsewhere']);
+  assert.deepEqual(pathsOutside(['scan', PROJECT_ARG, '--json'], cwd), []);
 });
 
-test('command line: no case wrote to the fixture project, the folder every case reads', () => {
+test('command line: no case wrote to the project copy, the folder every case reads', () => {
   assert.equal(fixtureFiles(), fixtureBefore);
 });
 
@@ -203,7 +208,7 @@ for (const [klass, gen] of Object.entries(ADDRESS_CLASSES)) {
           registryUrl(clean); // accepted: it would be asked for advisories, so ask the local server
           usable = `${registry.url}${repeatTo('/', i % 3)}`;
         } catch { /* refused: the child must exit with 2 */ }
-        return { args: ['scan', FIXTURE_PROJECT, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: usable } };
+        return { args: ['scan', PROJECT_ARG, '--json'], cwd: work.dir, env: { SCA_TRIAGE_REGISTRY: usable } };
       },
     });
   });

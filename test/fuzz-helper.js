@@ -7,7 +7,7 @@
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { rmSync, mkdtempSync } from 'node:fs';
+import { rmSync, mkdtempSync, cpSync } from 'node:fs';
 import { tmpdir, availableParallelism } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -175,16 +175,23 @@ async function pool(items, limit, fn) {
   }));
 }
 
-// Options that name a file or folder the command writes or reads. Every generated value for one
-// must resolve inside the case's own temporary folder (its working directory).
+// Options that name a file or folder the command writes or reads, and the positional project path
+// (every argument after the command that does not start with "-"). Every such value must resolve
+// inside the case's own temporary folder (its working directory).
 export const PATH_OPTIONS = ['--markdown', '--sbom', '--vex', '--malicious-advisories'];
 export function pathsOutside(args, cwd) {
   const root = resolve(cwd);
   const outside = [];
   args.forEach((a, i) => {
+    if (i > 0 && !a.startsWith('-')) {
+      const full = resolve(root, a);
+      if (full !== root && !full.startsWith(root + sep)) outside.push(a);
+      return;
+    }
+    // `--opt=value`; a value after a separate `--opt` is an argument of its own, checked above.
     const eq = PATH_OPTIONS.find((o) => a.startsWith(`${o}=`));
-    const value = eq ? a.slice(eq.length + 1) : (PATH_OPTIONS.includes(a) ? args[i + 1] : undefined);
-    if (value === undefined) return;
+    if (!eq) return;
+    const value = a.slice(eq.length + 1);
     const full = resolve(root, value);
     if (full !== root && !full.startsWith(root + sep)) outside.push(value);
   });
@@ -247,8 +254,12 @@ export const quietRegistry = (req, res) => {
   res.end(req.method === 'POST' ? '{}' : '{"versions":{"1.0.0":{}}}');
 };
 
-export function tempDir(prefix = 'sca-fuzz-') {
+// With `project`, the folder also holds a copy of the fixture project, named PROJECT_ARG, so a
+// child process run in it can scan the project by a relative path that stays inside the folder.
+export const PROJECT_ARG = 'project';
+export function tempDir(prefix = 'sca-fuzz-', { project = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
+  if (project) cpSync(FIXTURE_PROJECT, join(dir, PROJECT_ARG), { recursive: true });
   return { dir, remove: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
