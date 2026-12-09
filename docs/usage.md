@@ -72,11 +72,11 @@ covers the release checks and the `v1` tag.
 
 | | Meaning | What to do |
 |---|---|---|
-| **P1** | High or critical, and your code loads the package directly or through a dependency, or the scan could not rule that out | Fix now |
-| **P2** | High or critical but not loaded at runtime, or moderate and loaded | Schedule it |
+| **P1** | High or critical, and loaded | Fix now |
+| **P2** | High or critical but not loaded, or moderate and loaded | Schedule it |
 | **P3** | Everything else | Batch with routine upgrades |
 
-Each finding gets a reachability level. Four count as loaded:
+Each finding gets a reachability level. Four count as loaded, in every row of this table:
 
 - `imported`: your runtime code requires or imports it. A `require(`, `import(` or
   `import ... from` of the package name, written as a string, counts even inside a comment or a
@@ -86,7 +86,8 @@ Each finding gets a reachability level. Four count as loaded:
   that dependency (see below).
 - `via-imported`: an imported or named dependency pulls it in.
 - `incomplete`: the scan found no load of it, but something it needed was not read or resolved
-  (see below), so it can't rule a load out. The finding names what was not read.
+  (see below), so it can't rule a load out. The finding names what was not read. Ranking treats it
+  as loaded in every row: a moderate package it covers is P2, not P3.
 
 `config-only` (a development-only package loaded only by tool config files such as
 `vite.config.js`), `test-only` and `not-imported` don't. For `config-only`, development-only means

@@ -8,7 +8,7 @@
 
 `npm audit` lists everything. sca-triage ranks it:
 
-- **Reachability-aware.** A high or critical advisory in a package your code loads is P1, and so is one the scan could not rule out because it could not read everything; not loaded, P2.
+- **Reachability-aware.** A high or critical advisory in a package your code loads is P1; not loaded, P2.
 - **Smallest safe upgrade.** `fix` picks the least change that clears each advisory.
 - **Proven by your tests.** It runs `npm test` before and after, and saves an evidence report.
 
@@ -43,11 +43,11 @@ sca-triage --version
 
 | | When | Do |
 |---|---|---|
-| **P1** | High or critical, and loaded, or the scan could not read everything it needed to rule that out | Fix now |
+| **P1** | High or critical, loaded | Fix now |
 | **P2** | High or critical, not loaded; or moderate, loaded | Schedule |
 | **P3** | Everything else | Routine upgrades |
 
-Reachability only lowers priority. It never hides a finding.
+**Loaded** means your code loads the package directly or through a dependency, or the scan could not rule that out because it could not read everything (the finding says what it could not read). So an unreadable file can raise a package to P1 or P2, never hide it. Reachability only lowers priority. It never hides a finding.
 
 ## Safety
 
