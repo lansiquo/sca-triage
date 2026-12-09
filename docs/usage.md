@@ -13,8 +13,8 @@ a project that has a `package-lock.json`.
 first time and asks before it does. To install it instead, run `npm install -g sca-triage` and drop
 the `npx`.
 
-`scan` and `plan` read `package.json`, `package-lock.json`, workspace manifests and source
-files. They write only the report files you name (`--markdown`, `--sbom`, `--vex` and any other
+`scan` and `plan` read `package.json`, `package-lock.json`, workspace manifests, `.npmrc`, source
+files and the files its scripts run. They write only the report files you name (`--markdown`, `--sbom`, `--vex` and any other
 output option `--help` lists), overwrite a file already at a path you name, and change nothing else.
 They don't need `node_modules`. `fix` changes the project: read
 [Fix your project](#fix-your-project) before you run it.

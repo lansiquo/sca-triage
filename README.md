@@ -8,7 +8,7 @@
 
 `npm audit` lists everything. sca-triage ranks it:
 
-- **Reachability-aware.** A high or critical advisory in a package your code loads is P1; not loaded, P2.
+- **Reachability-aware.** A high or critical advisory in a package your code loads is P1, and so is one the scan could not rule out because it could not read everything; not loaded, P2.
 - **Smallest safe upgrade.** `fix` picks the least change that clears each advisory.
 - **Proven by your tests.** It runs `npm test` before and after, and saves an evidence report.
 
@@ -43,7 +43,7 @@ sca-triage --version
 
 | | When | Do |
 |---|---|---|
-| **P1** | High or critical, and loaded | Fix now |
+| **P1** | High or critical, and loaded, or the scan could not read everything it needed to rule that out | Fix now |
 | **P2** | High or critical, not loaded; or moderate, loaded | Schedule |
 | **P3** | Everything else | Routine upgrades |
 
