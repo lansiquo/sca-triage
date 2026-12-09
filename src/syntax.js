@@ -529,7 +529,7 @@ export const CHANGES_FOLDER = new Set(['cd', 'pushd']);
 // Package managers: they run package.json scripts, which are read too.
 export const RUNS_SCRIPTS = new Set(['npm', 'yarn', 'pnpm']);
 export const NODE = /^node(?:js)?(?:\.exe)?$/i;
-// node's own options, from `node --help` of Node 24, 22 and 20, and the V8 options scripts commonly
+// node's own options, from `node --help` of Node 24, 22 and 20 (--config-file is Node 24.23's name for --experimental-config-file), and the V8 options scripts commonly
 // pass, in three classes (A-541). The classes are this table and nothing else: the reader and its test
 // read them from here.
 //   (a) harmless: changes nothing about which code node finds or loads (the reason says why, from the help)
@@ -539,7 +539,7 @@ export const NODE = /^node(?:js)?(?:\.exe)?$/i;
 //       run       a package.json script (--run)
 //       eval      inline code (--eval, --print)
 //       env-file  a file whose NODE_OPTIONS (and NODE_PATH, see NODE_VARIABLES) node reads
-//       config    a JSON file whose node options node reads (--experimental-config-file) or whose builder
+//       config    a JSON file whose node options node reads (--experimental-config-file, --config-file) or whose builder
 //                 script it runs (--build-snapshot-config)
 //       test      what follows are test files (--test)
 //       url       the file to run is a URL (--entry-url)
@@ -555,7 +555,7 @@ const NODE_TABLE = [
   ['b', 'value', 'run', 'a package.json script node runs: followed as that script', '--run'],
   ['b', 'value', 'eval', 'inline code: read as code', '-e --eval -p --print'],
   ['b', 'value', 'env-file', 'a file of environment variables: its NODE_OPTIONS and NODE_PATH are read', '--env-file --env-file-if-exists'],
-  ['b', 'value', 'config', 'a JSON file of node options, or a snapshot builder script: read for what they load', '--experimental-config-file --build-snapshot-config'],
+  ['b', 'value', 'config', 'a JSON file of node options, or a snapshot builder script: read for what they load', '--experimental-config-file --config-file --build-snapshot-config'],
   ['b', 'flag', 'default-config', 'node.config.json in the folder node starts in: read as --experimental-config-file', '--experimental-default-config-file'],
   ['b', 'flag', 'test', 'what follows are test files: each is followed', '--test'],
   ['b', 'flag', 'url', 'the file to run is a URL: followed as that file', '--entry-url'],
@@ -608,8 +608,8 @@ const NODE_TABLE = [
   ['a', 'flag', undefined, 'a permission that decides nothing about what node loads: writes, child processes, workers, the inspector, OpenSSL stores, audit only', `--allow-child-process
     --allow-inspector --allow-openssl-store --allow-worker --permission-audit`],
   ['a', 'value', undefined, 'a permission that decides nothing about what node loads: writes', '--allow-fs-write'],
-  ['a', 'flag', undefined, 'test runner settings for the test files node is given', `--experimental-test-coverage --test-force-exit --test-only --test-randomize
-    --test-update-snapshots`],
+  ['a', 'flag', undefined, 'test runner settings for the test files node is given', `--experimental-test-coverage --test-coverage-include-all --test-force-exit
+    --test-only --test-randomize --test-update-snapshots`],
   ['a', 'value', undefined, 'test runner settings for the test files node is given', `--test-concurrency --test-coverage-branches --test-coverage-exclude
     --test-coverage-functions --test-coverage-include --test-coverage-lines --test-isolation --experimental-test-isolation --test-name-pattern
     --test-random-seed --test-reporter-destination --test-rerun-failures --test-shard --test-skip-pattern --test-timeout --experimental-test-tag-filter`],

@@ -757,7 +757,7 @@ function nodeArgs(ctx, words, start, cwds, origin, what, options = false) {
   return words.length;
 }
 
-// A JSON file node reads for its own options: --experimental-config-file's "nodeOptions" (each preload
+// A JSON file node reads for its own options: --experimental-config-file's (or --config-file's) "nodeOptions" (each preload
 // in it), or --build-snapshot-config's "builder" (a script it runs). One that can't be read or parsed is
 // unreadable.
 function configFile(ctx, path, option, cwds, origin, what) {

@@ -388,6 +388,7 @@ test('scan fails the default gate for every way the project loads a vulnerable p
       'loading a test reporter module': { start: 'node --test --test-reporter=./hook.test.js server.js' },
       'loading a test global setup module': { start: 'node --test --test-global-setup ./hook.test.js server.js' },
       'giving node a config file that preloads': { start: 'node --experimental-config-file=node.config.json server.js' },
+      'giving node a config file that preloads, by its Node 24.23 name': { start: 'node --config-file=node.config.json server.js' },
       'preloading through npm --node-options': { start: 'npm run serve --node-options="--require ./hook.test.js"', serve: 'node server.js' },
       'preloading through npm_config_node_options': { start: 'npm_config_node_options="-r ./hook.test.js" npm run serve', serve: 'node server.js' },
     }).map(([how, scripts]) => [`a script ${how}`, {
@@ -532,6 +533,10 @@ test('a look-alike of a load changes no ranking, installed or not', async (t) =>
     }])),
     // node options that load no code: no warning, no ranking.
     'scripts.start giving node options that load nothing': { files: { 'package.json': manifest({ scripts: { start: 'node --max-old-space-size=64 --no-warnings --inspect=9229 --trace_warnings --stack-size 2000 src/index.js' } }) }, quiet: /does not know/ },
+    // --config-file (Node 24.23, the stable name of --experimental-config-file) is a known option: read, not "does not know".
+    'scripts.start giving node --config-file': { files: { 'package.json': manifest({ scripts: { start: 'node --config-file=node.config.json src/index.js' } }), 'node.config.json': '{ "nodeOptions": {} }' }, quiet: /cannot prove|does not know/ },
+    // --test-coverage-include-all (Node 24.23) only adds never-loaded files to the coverage report: a class (a) test runner setting.
+    'scripts.start giving node --test-coverage-include-all': { files: { 'package.json': manifest({ scripts: { start: 'node --test --test-coverage-include-all src/index.js' } }) }, quiet: /cannot prove|does not know/ },
     // First lines that start no node with a preload: a direct node path gets ONE word ("-r ./hook.test.js",
     // which node refuses), env without -S gets one program name, and after a byte order mark there is
     // no #! line at all (Node reads the line as a comment).
