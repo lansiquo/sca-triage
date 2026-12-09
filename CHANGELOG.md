@@ -52,6 +52,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command that moves `v1` by hand. [W-sca-triage-11]
 
 ### Fixed
+- The scan's table of node options did not list two options Node 24.23 added, so a script giving
+  them got the "an option the scan does not know" warning, and the test that checks the table
+  against `node --help` failed on Node 24.23 and later. `--config-file=node.config.json` (the
+  new name of `--experimental-config-file`) is now read as a config file whose preloads are
+  followed, and `--test-coverage-include-all` is known to load no code. Findings and exit codes
+  are unchanged. [W-sca-triage-43]
 - `scan` now rejects output options that name the same file through a symbolic or hard link,
   before writing any output. For example, `--sbom real/out.json --vex link/out.json` exits 2
   when `link` points to `real`, preserving any existing file. [W-sca-triage-F-1.2]
