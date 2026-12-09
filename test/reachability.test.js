@@ -752,7 +752,7 @@ test('template interpolations and escaped specifiers retain nested and subsequen
   for (const name of ['inside', 'deep', 'after', 'escaped', 'braced', 'octal', 'crlf']) assert.ok(imports.has(name), name);
 });
 
-// node's options come from node's own help (Node 24.22.1, 22.23.5 and 20.20.2 list these): every option
+// node's options come from node's own help (Node 24.24.0, 22.24.0 and 20.20.2 list these): every option
 // that names code to load or a script to start is in the reader's table with what it loads, and every
 // option and environment variable the running node lists is in one of the table's three classes (A-541):
 // (a) harmless, (b) names code the reader follows, (c) changes how or where node finds or loads code and
@@ -762,12 +762,12 @@ test('every node option that loads code or starts a script is in the reader\'s o
   const loads = {
     '-r': 'preload', '--require': 'preload', '--import': 'preload', '--loader': 'preload', '--experimental-loader': 'preload',
     '--test-global-setup': 'preload', '--test-reporter': 'preload', '--run': 'run', '-e': 'eval', '--eval': 'eval', '-p': 'eval', '--print': 'eval',
-    '--env-file': 'env-file', '--env-file-if-exists': 'env-file', '--experimental-config-file': 'config', '--build-snapshot-config': 'config',
+    '--env-file': 'env-file', '--env-file-if-exists': 'env-file', '--experimental-config-file': 'config', '--config-file': 'config', '--build-snapshot-config': 'config',
     '--experimental-default-config-file': 'default-config', '--snapshot-blob': 'blob', '--experimental-package-map': 'blob',
     '--experimental-policy': 'blob', '--test': 'test', '--entry-url': 'url',
   };
   for (const [option, kind] of Object.entries(loads)) assert.equal(NODE_OPTIONS.get(option)?.loads, kind, option);
-  for (const spelling of ['--require=./a.js', '--run=x', '--experimental_loader=x', '--test-reporter=./r.js']) assert.ok(nodeOption(spelling).entry?.loads, spelling);
+  for (const spelling of ['--config-file=./node.config.json', '--require=./a.js', '--run=x', '--experimental_loader=x', '--test-reporter=./r.js']) assert.ok(nodeOption(spelling).entry?.loads, spelling);
   const help = spawnSync(process.execPath, ['--help'], { encoding: 'utf8' }).stdout;
   const listed = [...help.matchAll(/^ {2}(-\S.*?)(?: {2,}|$)/gm)].flatMap(([, names]) => names.split(/,\s*/))
     .map((name) => name.replace(/[=[ ].*$/, '')).filter((name) => name.startsWith('-') && name !== '-' && name !== '--');
