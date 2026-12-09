@@ -8,7 +8,7 @@ import { triage, gateFails } from '../src/triage.js';
 import { planFixes, applyFixes, pinCommands, targetLabel } from '../src/fix.js';
 import { toCycloneDx, toVex } from '../src/cyclonedx.js';
 import { loadMaliciousAdvisories, matchMalicious } from '../src/malicious.js';
-import { formatTable, formatMarkdown, formatTestsLine, displayName, plain, lineStart, formatBundled, formatManual, formatMajor } from '../src/report.js';
+import { formatTable, formatMarkdown, formatTestsLine, displayName, plain, lineStart, formatBundled, formatManual, formatMajor, formatLocal } from '../src/report.js';
 
 const HELP = `Usage:
   sca-triage scan [dir] [--json] [--markdown <file>] [--fail-on P1|P2|P3|none]
@@ -38,7 +38,8 @@ fix    Apply those upgrades, run "npm test", rescan, and write an evidence
        "fix --dry-run" is the same as "plan".
 
 Priorities:
-  P1  high/critical, and your code loads the package (directly or through a dependency)
+  P1  high/critical, and your code loads the package (directly or through a dependency),
+      or the scan could not read everything it needed to rule that out
   P2  high/critical but not loaded at runtime, or moderate and loaded
   P3  everything else
 
@@ -170,7 +171,7 @@ async function main() {
         );
       }
       for (const f of plan.unfixable) process.stdout.write(lineStart(`${displayName(f)}@${f.version}: ${f.fix.verified === false && f.fix.target ? 'candidate target is unverified; review manually' : 'no fixed version published yet'}`) + '\n');
-      for (const line of [...formatManual(plan.manual), ...formatMajor(plan.major), ...formatBundled(plan.bundled)]) process.stdout.write(line + '\n');
+      for (const line of [...formatManual(plan.manual), ...formatMajor(plan.major), ...formatBundled(plan.bundled), ...formatLocal(plan.local)]) process.stdout.write(line + '\n');
       if (plan.actions.some((a) => a.pins.length) && plan.actions.some((a) => a.overrides.length)) {
         process.stdout.write('Overrides are planned again after the direct upgrades: fix writes only those still needed.\n');
       }
@@ -193,7 +194,7 @@ async function main() {
     const targets = new Set(r.plan.actions.map(targetLabel));
     process.stdout.write(`Verified ${new Set(r.verification.confirmed).size} of ${targets.size} upgrade target(s):\n${r.changes.map((c) => `  ${plain(c)}`).join('\n')}\n`);
     if (r.plan.notNeeded.length) process.stdout.write(`Not needed after the direct upgrades, so no override was written: ${plain(r.plan.notNeeded.join(', '))}\n`);
-    for (const line of [...formatManual(r.plan.manual), ...formatMajor(r.plan.major), ...formatBundled(r.plan.bundled)]) process.stdout.write(line + '\n');
+    for (const line of [...formatManual(r.plan.manual), ...formatMajor(r.plan.major), ...formatBundled(r.plan.bundled), ...formatLocal(r.plan.local)]) process.stdout.write(line + '\n');
     for (const w of new Set([...(r.before.warnings || []), ...(r.after.warnings || [])])) process.stderr.write(`warning: ${plain(w)}\n`);
     process.stdout.write(`${formatTestsLine(r)}\n`);
     process.stdout.write(`After: ${r.after.findings.length} vulnerable packages (P1: ${r.after.summary.P1}, P2: ${r.after.summary.P2}, P3: ${r.after.summary.P3})\n`);

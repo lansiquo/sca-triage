@@ -4,7 +4,7 @@
 
 import { loadProject } from './lockfile.js';
 import { fetchAdvisories, fetchVersions, severityRank } from './advisories.js';
-import { findImports, resolveImports, classify, REACHABILITY_RANK, MAX_FILE_BYTES } from './reachability.js';
+import { findImports, resolveImports, classify, REACHABILITY_RANK } from './reachability.js';
 import { satisfies, compare, parse, isPrerelease, sortVersions, releaseLine } from './semver.js';
 
 // satisfies(), but a range or version this tool can't parse counts as a match, with a
@@ -19,7 +19,7 @@ export function affects(version, range, warnings, context = '') {
   }
 }
 
-// P1: high/critical and the code loads it. Fix now.
+// P1: high/critical and the code loads it, or the scan could not rule that out. Fix now.
 // P2: high/critical but not loaded at runtime, or moderate and loaded. Schedule it.
 // P3: everything else. Batch with routine upgrades.
 export function priorityFor(severity, reachability) {
@@ -88,7 +88,7 @@ export async function triage(projectDir, { advisoryLookup = fetchAdvisories, ver
   const project = loadProject(projectDir);
   // Production dependencies the code may load by name (a view engine set with app.set).
   const prodNames = new Set(project.installs.filter((i) => i.declaredBy.some((d) => d.kind !== 'dev')).map((i) => i.name));
-  const sources = findImports(projectDir, { workspaces: project.workspaces, names: prodNames });
+  const sources = findImports(projectDir, { workspaces: project.workspaces, names: prodNames, listed: project.listed });
   const imports = resolveImports(project, sources);
   // Advisories and versions are looked up by the real package name ("lodash" for
   // "foo": "npm:lodash@..."); reachability uses the installed name.
@@ -121,7 +121,9 @@ export async function triage(projectDir, { advisoryLookup = fetchAdvisories, ver
 
   const warnings = [
     ...project.warnings,
-    ...sources.skipped.map((file) => `${file} is larger than ${MAX_FILE_BYTES / 1e6} MB, so its imports were not read: packages it loads may rank too low`),
+    ...imports.unread.map((u) => `${u.file} ${u.reason}: every vulnerable package the scan did not find loaded ranks as loaded ("incomplete"), since it could load any of them`),
+    // A warning that changes rankings says how (ranks); the others are stated limits.
+    ...imports.notFollowed.map((w) => (w.ranks ? `${w.where} ${w.reason}` : `${w.where} ${w.reason}: a package loaded only this way can rank lower than it should (this warning changes no priority)`)),
   ];
   const findings = [];
   // First pass: which installs an advisory affects. Then look up published versions for
@@ -210,8 +212,10 @@ export async function triage(projectDir, { advisoryLookup = fetchAdvisories, ver
     project: project.name,
     scannedAt: new Date().toISOString(),
     packagesScanned: project.installs.length,
-    inventory: [...project.byPath.values()].map(({ name, realName, version, path, dependencyPaths, bundledIn }) => ({
-      name, realName, version, path, dependencyPaths, bundledIn,
+    // A linked local package (a "file:" dependency) is checked like an installed copy: `local` says so.
+    inventory: [...project.byPath.values()].map((item) => ({
+      name: item.name, realName: item.realName, version: item.version, path: item.path, dependencyPaths: item.dependencyPaths, bundledIn: item.bundledIn,
+      ...(!item.path.includes('node_modules/') && project.installs.includes(item) ? { local: true } : {}),
     })),
     summary: {
       P1: findings.filter((f) => f.priority === 'P1').length,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,7 +26,11 @@ const finding = (values = {}) => ({ package: 'x', installedAs: 'x', version: '1.
   direct: false, declaredBy: [], requiredBy: [], copiesInstalled: 2, priority: 'P1', fix: { target: '1.0.1' }, ...values });
 
 async function registry(t, response) {
-  const server = createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(response(req))); });
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(response(req, body))); });
+  });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => server.close(r)));
   return `http://127.0.0.1:${server.address().port}`;
@@ -76,13 +80,14 @@ test('F06: malformed and incomplete inventories fail, absent optional dependenci
 });
 
 test('lockfiles npm really writes still load: skipped peers, outside file: folders, empty specs, build metadata, a git dependency with no version', (t) => {
-  // npm leaves peers out with legacy-peer-deps, and a file: folder outside the project gets no installs.
+  // npm leaves peers out with legacy-peer-deps, and a file: folder outside the project gets no installs
+  // of its own; the folder itself is checked by its name and version.
   const peers = project(t, { dependencies: { a: '1.0.0' } }, { 'node_modules/a': { version: '1.0.0', peerDependencies: { p: '^1.0.0' } } });
   assert.equal(loadProject(peers).installs.length, 1);
   const linked = project(t, { dependencies: { shared: 'file:../shared' } }, {
     '../shared': { version: '1.0.0', dependencies: { c: '1.0.0' } }, 'node_modules/shared': { resolved: '../shared', link: true },
   });
-  assert.equal(loadProject(linked).installs.length, 0);
+  assert.deepEqual(loadProject(linked).installs.map((i) => `${i.name}@${i.version}`), ['shared@1.0.0']);
   const tgz = (file) => `https://registry.npmjs.org/x/-/${file}.tgz`;
   const any = project(t, { dependencies: { x: '' } }, { 'node_modules/x': { version: '1.0.0', resolved: tgz('x-1.0.0'), dependencies: { y: '' } }, 'node_modules/y': { version: '1.0.0' } });
   assert.equal(loadProject(any).installs.length, 2);
@@ -234,6 +239,177 @@ test('a production dependency named in a string counts as loaded; a dev-only pac
     ['devstr', 'not-imported', 'P2', ''], ['ejs', 'named', 'P1', 'server.js:1'],
     ['pug', 'imported', 'P1', 'app.config.js:1'], ['vite', 'config-only', 'P2', 'vite.config.js:1'],
   ]);
+});
+
+// sca-triage-Q3: a lockfile field whose value decides the ranking, of a type or value npm never writes,
+// stops the scan (exit code 2) with a message naming the entry and the field. Read as a truth value,
+// "false" or {} made the production package app.config.js loads development-only: P2 and a passing gate.
+test('Q3: a malformed lockfile decision field stops the scan; well-formed values rank as before', async (t) => {
+  const high = { id: 1, url: 'https://example.invalid/advisory/G-test', title: 'synthetic', severity: 'high', vulnerable_versions: '*' };
+  const url = await registry(t, (req) => (req.method === 'POST' ? { x: [high] } : { versions: { '1.0.0': {} } }));
+  const scan = async (entry, { pkg = { dependencies: { x: '1.0.0' } }, files = { 'app.config.js': "require('x');\n" } } = {}) => {
+    const dir = project(t, pkg, { 'node_modules/x': { version: '1.0.0', ...entry } });
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+    const r = await run(['scan', dir], { SCA_TRIAGE_REGISTRY: url });
+    return [r.code, /^\[(P\d)\]/m.exec(r.stdout)?.[1] ?? null, r.stderr.trim()];
+  };
+  const git = 'git+https://example.invalid/x.git#0123456789abcdef0123456789abcdef01234567';
+  for (const [field, values, extra = {}] of [
+    ['dev', ['false', {}, 1, [], null]], ['optional', ['false', 1]], ['inBundle', ['false', 1]],
+    ['bin', ['cli.js', ['cli.js'], null, { x: 1 }]], ['name', ['', ' ']], ['version', ['', ' '], { resolved: git }],
+  ]) {
+    for (const value of values) {
+      const message = `sca-triage: lockfile entry node_modules/x: ${field} must`;
+      const [code, priority, stderr] = await scan({ ...extra, [field]: value });
+      assert.deepEqual([code, priority, stderr.startsWith(message)], [2, null, true], `${field}: ${JSON.stringify(value)}: ${stderr}`);
+    }
+  }
+  // The boolean controls stay P1 (exit 1); a development package marked dev: true and loaded only by a
+  // config file stays P2, as before.
+  for (const entry of [{ dev: false }, { optional: false }, { optional: true }, { inBundle: false }, { bin: { x: 'cli.js' } }, { name: 'x' }]) {
+    assert.deepEqual(await scan(entry), [1, 'P1', ''], JSON.stringify(entry));
+  }
+  assert.deepEqual(await scan({ dev: true }, { pkg: { devDependencies: { x: '1.0.0' } } }), [0, 'P2', '']);
+  // Run by a script through node_modules/.bin, a copy is traced by its bin map: {command: file} is what npm writes.
+  const viaBin = { pkg: { scripts: { start: 'node node_modules/.bin/x' }, dependencies: { a: '1.0.0' } }, files: {} };
+  const transitive = async (bin) => {
+    const dir = project(t, viaBin.pkg, { 'node_modules/a': { version: '1.0.0', dependencies: { x: '1.0.0' } }, 'node_modules/x': { version: '1.0.0', bin } });
+    const r = await run(['scan', dir], { SCA_TRIAGE_REGISTRY: url });
+    return [r.code, /^\[(P\d)\] x@/m.exec(r.stdout)?.[1] ?? null];
+  };
+  assert.deepEqual(await transitive({ x: 'cli.js' }), [1, 'P1']);
+  assert.deepEqual(await transitive('cli.js'), [2, null]);
+});
+
+// sca-triage-pr6-H1: a package name (an installed copy's `name`, a dependency, the name in a lockfile key) and
+// an installed version have npm's own shape, printable ASCII; a folder may be any text except control and
+// format characters, unpaired surrogates and text Unicode NFC changes. A name made only of U+200B or a NUL
+// passed the blank check, x went unscanned and the gate passed (exit 0). Each case runs with node_modules
+// on disk and without; the registry knows advisories only for the names in `known`.
+test('H1: names and versions outside printable ASCII and invisible folder characters stop the scan; real names and folders still rank', async (t) => {
+  const high = { id: 1, url: 'https://example.invalid/advisory/G-test', title: 'synthetic', severity: 'high', vulnerable_versions: '*' };
+  const known = new Set(['x']);
+  const url = await registry(t, (req, body) => (req.method === 'POST'
+    ? Object.fromEntries(Object.keys(JSON.parse(body)).filter((n) => known.has(n)).map((n) => [n, [high]]))
+    : { versions: { '1.0.0': {} } }));
+  const git = 'git+https://example.invalid/x.git#0123456789abcdef0123456789abcdef01234567';
+  const scan = async ({ name = 'x', key = `node_modules/${name}`, pkg = { dependencies: { [name]: '1.0.0' } }, entry = {}, extra = {}, files = {} }) => {
+    const out = [];
+    for (const installed of [false, true]) {
+      const entries = { [key]: { version: '1.0.0', ...entry }, ...extra };
+      const dir = project(t, pkg, entries);
+      for (const [file, text] of Object.entries({ 'index.js': `require(${JSON.stringify(name)});\n`, ...files })) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true });
+        writeFileSync(join(dir, file), text);
+      }
+      if (installed) {
+        for (const [path, e] of Object.entries(entries)) {
+          if (!path.includes('node_modules/') || e.link || /\u0000/.test(path)) continue;
+          json(join(dir, ...path.split('/'), 'package.json'), { name: path.split('node_modules/').pop(), version: '1.0.0', main: 'index.js' });
+          writeFileSync(join(dir, ...path.split('/'), 'index.js'), 'module.exports = 1;\n');
+        }
+      }
+      const r = await run(['scan', dir], { SCA_TRIAGE_REGISTRY: url });
+      out.push([r.code, new RegExp(`^\\[(P\\d)\\] ${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}@`, 'm').exec(r.stdout)?.[1] ?? null, r.stderr.trim().split('\n')[0]]);
+    }
+    assert.deepEqual(out[0], out[1], 'the same with node_modules on disk');
+    return out[0];
+  };
+  const stops = async (what, options, field) => {
+    const [code, priority, stderr] = await scan(options);
+    assert.deepEqual([code, priority], [2, null], `${what}: ${stderr}`);
+    assert.match(stderr, new RegExp(`^sca-triage: lockfile entry [^:]*: ${field}`), what);
+    assert.ok(!/[\p{Cc}\p{Cf}]/u.test(stderr) && stderr.isWellFormed(), `${what}: the message shows invisible text as escapes`);
+    return stderr;
+  };
+  // The review's cases, then characters and shapes outside npm's printable-ASCII name and version.
+  const odd = ['\u200b', '\u0000', '\u00a0x', '\ufeffx', 'x\u2060', 'x\u180e', 'x\u00ad', '\u202ex', 'x\u3000', 'x\ty', 'x\ny', 'x\ud800',
+    '\u0301', '\u0445', '\uff58', 'x\u{1f600}', 'x y'];
+  for (const value of [...odd, '.', '..', '@s/x/y', '_x', '.x', '@x', 'node_modules']) {
+    await stops(`name ${JSON.stringify(value)}`, { entry: { name: value } }, 'name must be a package name');
+  }
+  for (const value of [...odd.map((c) => `1.0.0${c}`), '\u0661.0.0', '\uff11.0.0', '1.0.0 beta']) {
+    await stops(`version ${JSON.stringify(value)}`, { entry: { version: value, resolved: git } }, 'version must be printable ASCII');
+  }
+  for (const key of ['node_modules/\u200b', 'node_modules/x\u200b', 'node_modules/x\u0000', 'node_modules/\u0445']) {
+    await stops(`key ${JSON.stringify(key)}`, { key, pkg: { optionalDependencies: { x: '1.0.0' } } }, 'path must be a folder, then node_modules/<package name>');
+  }
+  // Controls: npm's names, legacy ones included, and versions rank as before. npm allows a name over 214
+  // characters for old packages (a warning, not an error), so it is accepted. A printable version that is
+  // not semver, from git, is skipped with a warning, as documented.
+  for (const name of ['x', '@scope/pkg', 'a.b-c_d~e', 'LegacyName', 'x'.repeat(215)]) {
+    known.add(name);
+    assert.deepEqual(await scan({ name, entry: { name } }), [1, 'P1', ''], name.slice(0, 20));
+  }
+  for (const version of ['1.0.0', '1.2.3-beta.1+build.5', '0.0.0-development']) {
+    assert.deepEqual(await scan({ entry: { version } }), [1, 'P1', ''], version);
+  }
+  assert.deepEqual(await scan({ entry: { version: 'not-semver', resolved: git } }), [0, null, '']);
+  // Folders: npm writes a workspace folder as it is named ("packages/café", "packages/my app", lockfile keys
+  // and link targets copied from npm install --ignore-scripts); each still ranks the x its own code loads.
+  // A decomposed accent (NFD, as macOS writes names) is visible text too; a folder whose name only contains
+  // "node_modules" is a folder when no "/" follows that text.
+  for (const folder of ['packages/caf\u00e9', 'packages/caf\u00e9'.normalize('NFD'), 'packages/my app', '\u043f\u0430\u043a\u0435\u0442\u044b/core',
+    'my_node_modules', 'packages/node_modules_tools']) {
+    const name = `ws-${folder.length}`;
+    const workspace = { name, version: '1.0.0', dependencies: { x: '1.0.0' } };
+    const files = { 'index.js': '\n', [`${folder}/package.json`]: JSON.stringify(workspace), [`${folder}/index.js`]: "require('x');\n" };
+    const extra = { [`node_modules/${name}`]: { resolved: folder, link: true }, [folder]: workspace };
+    assert.deepEqual(await scan({ pkg: { workspaces: [folder] }, extra, files }), [1, 'P1', ''], folder);
+  }
+  // A folder with an invisible or ambiguous character stops the scan, with the folder on disk or not.
+  for (const folder of ['packages/caf\u200b', 'packages/a\u0000b', 'packages/\u202eapp', 'packages/cafe\u0301\u200d']) {
+    const workspace = { name: 'ws', version: '1.0.0', dependencies: { x: '1.0.0' } };
+    const files = folder.includes('\u0000') ? {} : { [`${folder}/package.json`]: JSON.stringify(workspace), [`${folder}/index.js`]: "require('x');\n" };
+    const stderr = await stops(`folder ${JSON.stringify(folder)}`, { pkg: { workspaces: [folder] }, extra: { [folder]: workspace, 'node_modules/ws': { resolved: folder, link: true } }, files }, 'folder must be plain text');
+    for (const c of ['\u200b', '\u202e']) if (folder.includes(c)) assert.ok(stderr.includes(folder.replace(c, `\\u${c.charCodeAt(0).toString(16)}`)), stderr);
+  }
+});
+
+test('L1: a local file: package is looked up by its own name and version, so both must be printable ASCII', async (t) => {
+  const high = { id: 1, url: 'https://example.invalid/advisory/G-test', title: 'synthetic', severity: 'high', vulnerable_versions: '*' };
+  const known = new Set(['x', 'My Lib']);
+  const url = await registry(t, (req, body) => (req.method === 'POST'
+    ? Object.fromEntries(Object.keys(JSON.parse(body)).filter((n) => known.has(n)).map((n) => [n, [high]]))
+    : { versions: { '1.0.0': {} } }));
+  // What npm install writes for "dependencies": { "<dep>": "file:<folder>" }: a link entry, the folder entry
+  // with the folder's own name and version, and (installed) node_modules/<dep> as a link to the folder.
+  const scan = async ({ folder = 'packages/x', name = 'x', version = '1.0.0', dep = 'x' } = {}) => {
+    const out = [];
+    for (const installed of [false, true]) {
+      const pkg = { dependencies: { [dep]: `file:${folder}` } };
+      const dir = project(t, pkg, { [`node_modules/${dep}`]: { resolved: folder, link: true }, [folder]: { name, version } });
+      json(join(dir, folder, 'package.json'), { name, version, main: 'index.js' });
+      writeFileSync(join(dir, folder, 'index.js'), 'module.exports = 1;\n');
+      writeFileSync(join(dir, 'index.js'), `require(${JSON.stringify(dep)});\n`);
+      if (installed) {
+        mkdirSync(join(dir, 'node_modules'));
+        symlinkSync(join('..', ...folder.split('/')), join(dir, 'node_modules', dep), 'junction');
+      }
+      const r = await run(['scan', dir], { SCA_TRIAGE_REGISTRY: url });
+      out.push([r.code, /^\[(P\d)\] /m.exec(r.stdout)?.[1] ?? null, r.stderr.trim().split('\n')[0].replaceAll(dir, '<project>')]);
+    }
+    assert.deepEqual(out[0], out[1], 'the same with node_modules on disk');
+    return out[0];
+  };
+  // The review's characters after the vulnerable package's name, and after its version.
+  for (const c of ['️', '͏', ' ', ' ', '⠀', '᠎']) {
+    const escape = `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    for (const [field, options] of [['name', { name: `x${c}` }], ['version', { version: `1.0.0${c}` }]]) {
+      const [code, priority, stderr] = await scan(options);
+      assert.deepEqual([code, priority], [2, null], `${field} ${escape}: ${stderr}`);
+      assert.match(stderr, /^sca-triage: <project>[\\/]packages[\\/]x[\\/]package\.json: |^sca-triage: lockfile entry packages\/x: /, stderr);
+      assert.ok(stderr.includes(`${field} "${field === 'name' ? 'x' : '1.0.0'}${escape}"`), `${field} ${escape}: ${stderr}`);
+      assert.ok(/^[\x20-\x7e]*$/.test(stderr), `${field} ${escape}: the message is printable ASCII`);
+    }
+  }
+  // Controls: the clean package is found; a name with spaces from a folder with a space scans; a clean name in
+  // a folder named with an accent, composed or decomposed, is found.
+  assert.deepEqual(await scan(), [1, 'P1', '']);
+  assert.deepEqual(await scan({ folder: 'packages/my lib', name: 'My Lib', dep: 'my-lib' }), [1, 'P1', '']);
+  for (const folder of ['packages/café', 'packages/café'.normalize('NFD')]) {
+    assert.deepEqual(await scan({ folder }), [1, 'P1', ''], folder.normalize('NFD').length);
+  }
 });
 
 test('F14: one workspace cannot lend import evidence to another installed copy', async (t) => {

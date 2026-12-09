@@ -76,9 +76,12 @@ export function planFixes(result, { minPriority = 'P3', allowMajor = false } = {
   const selected = result.findings.filter((f) => priorityRank(f.priority) >= threshold);
   // Copies bundled inside another package's tarball: npm overrides can't reach them, so
   // they are listed for a manual upgrade of that package instead of planned.
-  const bundled = selected.filter((f) => f.bundledIn);
-  const unfixable = selected.filter((f) => !f.bundledIn && (!f.fix.target || f.fix.verified === false));
-  const fixable = selected.filter((f) => !f.bundledIn && f.fix.target && f.fix.verified !== false);
+  // A local package (a "file:" or link dependency) is the project's own folder: a registry version
+  // would replace it, so it is listed, never planned.
+  const local = selected.filter((f) => !f.path.includes('node_modules/'));
+  const bundled = selected.filter((f) => f.bundledIn && !local.includes(f));
+  const unfixable = selected.filter((f) => !f.bundledIn && !local.includes(f) && (!f.fix.target || f.fix.verified === false));
+  const fixable = selected.filter((f) => !f.bundledIn && !local.includes(f) && f.fix.target && f.fix.verified !== false);
 
   const byName = new Map(); // installed name -> findings
   for (const f of fixable) {
@@ -158,7 +161,7 @@ export function planFixes(result, { minPriority = 'P3', allowMajor = false } = {
   const major = allowMajor ? [] : actions.filter((a) => a.crossesMajor);
   const manual = [];
   const planned = settle(actions.filter((a) => !major.includes(a)), result.inventory, manual);
-  return { actions: planned, unfixable, bundled, manual, major };
+  return { actions: planned, unfixable, bundled, manual, major, local };
 }
 
 // Split the actions into those that can be applied safely and those that need a manual

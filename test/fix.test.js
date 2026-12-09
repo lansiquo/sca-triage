@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { planFixes, applyOverrides, applyFixes, pinCommands, targetLabel } from '../src/fix.js';
 import { triage } from '../src/triage.js';
+import { formatLocal } from '../src/report.js';
 
 const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 
@@ -26,6 +27,19 @@ function finding(overrides) {
     fix: { crossesMajor: false, ...overrides.fix },
   };
 }
+
+// A "file:" or link dependency is the project's own folder: a registry version would replace it.
+test('a local package is listed as local, never planned for a registry version', () => {
+  const local = finding({ package: 'corp-kit', installedAs: 'corp-kit', path: 'vendor/kit', direct: true, version: '1.2.3', fix: { target: '2.0.1', verified: true, crossesMajor: true } });
+  const other = finding({ fix: { target: '1.0.1', verified: true } });
+  for (const allowMajor of [false, true]) {
+    const plan = planFixes({ findings: [local, other] }, { allowMajor });
+    assert.deepEqual(plan.local, [local]);
+    assert.deepEqual([...plan.actions, ...plan.major, ...plan.manual.map((m) => m.action)].map((a) => a.package), ['x']);
+    assert.deepEqual([...plan.unfixable, ...plan.bundled], []);
+  }
+  assert.deepEqual(formatLocal([local]), ['Local packages (file: or link dependencies), not changed by fix; update them in their folder:', '  corp-kit@1.2.3 in vendor/kit']);
+});
 
 test('copies on different major lines get their own target, scoped to their parents', () => {
   const plan = planFixes({
