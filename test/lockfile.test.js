@@ -400,3 +400,22 @@ test('a project with an npm-shrinkwrap.json is refused, since npm installs from 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a project without package-lock.json, or with a link entry that has no usable target, is refused rather than scanned as empty', (t) => {
+  const root = { name: 'app', version: '1.0.0', dependencies: { x: '^1.0.0' } };
+  const lock = (packages) => JSON.stringify({ lockfileVersion: 3, packages: { '': root, ...packages } });
+  const target = { version: '1.0.0' };
+  for (const [label, packages, expected] of [
+    ['no lockfile', null, /no package-lock\.json in .* \(run "npm install --package-lock-only" first\)/],
+    ['link with no resolved', { 'node_modules/x': { link: true } }, /lockfile link node_modules\/x has an unsupported or missing target/],
+    ['link to an entry that does not exist', { 'node_modules/x': { link: true, resolved: 'libs/x' } }, /unsupported or missing target/],
+    ['link to another link', { 'node_modules/x': { link: true, resolved: 'node_modules/y' }, 'node_modules/y': { link: true, resolved: 'libs/y' }, 'libs/y': target }, /unsupported or missing target/],
+    ['link whose resolved value is not a string', { 'node_modules/x': { link: true, resolved: 7 }, '7': target }, /lockfile entry node_modules\/x|must be a string/],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'sca-triage-link-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(root));
+    if (packages) writeFileSync(join(dir, 'package-lock.json'), lock(packages));
+    assert.throws(() => loadProject(dir), expected, label);
+  }
+});

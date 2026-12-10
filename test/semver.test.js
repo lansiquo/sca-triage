@@ -9,6 +9,17 @@ test('compares versions, including prereleases', () => {
   assert.equal(compare('2.0.0-rc.1', '2.0.0'), -1);
 });
 
+test('prerelease ordering follows semver for every pair of identifier shapes', () => {
+  // [a, b, expected compare(a, b)]; each pair is also checked reversed.
+  for (const [a, b, expected] of [
+    ['2.0.0', '2.0.0-rc.1', 1], ['1.0.0-alpha', '1.0.0-beta', -1], ['1.0.0-rc.1', '1.0.0-rc.1', 0],
+    ['1.0.0-beta.1', '1.0.0-beta', 1], ['1.0.0-1', '1.0.0-alpha', -1], ['1.0.0-alpha.2', '1.0.0-alpha.10', -1],
+  ]) {
+    assert.equal(compare(a, b), expected, `${a} vs ${b}`);
+    assert.equal(compare(b, a), -expected || 0, `${b} vs ${a}`);
+  }
+});
+
 test('matches the range syntax npm advisories use', () => {
   assert.ok(satisfies('1.2.5', '>=1.0.0 <1.2.6'));
   assert.ok(!satisfies('1.2.6', '>=1.0.0 <1.2.6'));
@@ -18,6 +29,17 @@ test('matches the range syntax npm advisories use', () => {
   assert.ok(!satisfies('0.7.0', '<0.5.0 || >=1.0.0 <1.1.0'));
   assert.ok(satisfies('3.0.0', '>= 2.0.0 < 4.0.0'));
   assert.ok(satisfies('9.9.9', '*'));
+});
+
+test('a strict greater-than bound excludes its own version, and ~ and ^ bounds stop where npm stops them', () => {
+  for (const [version, range, inside] of [
+    ['1.0.0', '>1.0.0', false], ['1.0.1', '>1.0.0', true],
+    ['1.2.3-rc.1', '~1.2.3', false], ['1.2.0-rc.1', '~1.2', true], ['1.2.9', '~1.2.3', true], ['1.3.0', '~1.2.3', false],
+    ['0.2.5', '^0.2.1', true], ['0.3.0', '^0.2.1', false],
+  ]) assert.equal(satisfies(version, range), inside, `${version} in ${range}`);
+  // A dependency spec (acceptsVersion) does not match prereleases of a hyphen range's lower bound.
+  assert.equal(acceptsVersion('1.0.0 - 1.2.0', '1.0.0-rc.1'), false);
+  assert.equal(acceptsVersion('^0.2.1', '0.2.5'), true);
 });
 
 test('rejects range syntax it does not understand instead of guessing', () => {
