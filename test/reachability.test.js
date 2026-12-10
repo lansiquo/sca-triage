@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
-import { findImports, packageNameFromSpecifier, classify, MAX_FILE_BYTES } from '../src/reachability.js';
+import { findImports, resolveImports, packageNameFromSpecifier, classify, MAX_FILE_BYTES } from '../src/reachability.js';
+import { loadProject } from '../src/lockfile.js';
 import { NODE_OPTIONS, NODE_VARIABLES, nodeOption } from '../src/syntax.js';
 
 const REACH = fileURLToPath(new URL('./fixtures/reach', import.meta.url));
@@ -800,4 +801,53 @@ test('every node option that loads code or starts a script is in the reader\'s o
   // An invented option, as a newer node could add: in no class, so the reader treats it as (c).
   assert.equal(nodeOption('--zzz-invented-option').entry, undefined);
   assert.equal(nodeOption('--zzz-invented-option').class, 'c');
+});
+
+test('scripts that start each other: a loop is reported once, a shared script is not a loop, and the chain limit is 8 scripts deep', (t) => {
+  const reasons = (scripts) => {
+    const dir = tempProject(t);
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', scripts }));
+    return findImports(dir).notFollowed.map((w) => w.reason);
+  };
+  const loops = (scripts) => reasons(scripts).filter((r) => r.includes('a loop npm would not finish'));
+  assert.deepEqual(loops({ a: 'npm run b', b: 'npm run a' }), ['scripts.b starts scripts.a again, a loop npm would not finish']);
+  assert.deepEqual(loops({ a: 'npm run b && npm run c', b: 'npm run d', c: 'npm run d', d: 'node x.js' }), []);
+  // A chain of test scripts started from a runtime script: 8 are followed, the 9th is where the limit applies.
+  const chain = (length) => {
+    const scripts = { start: 'npm run test:0' };
+    for (let i = 0; i < length; i++) scripts[`test:${i}`] = i === length - 1 ? 'node x.js' : `npm run test:${i + 1}`;
+    return reasons(scripts).filter((r) => r.includes('more than 8 deep'));
+  };
+  assert.deepEqual(chain(8), []);
+  assert.equal(chain(9).length, 1);
+  assert.match(chain(9)[0], /^scripts\.test:7 starts scripts more than 8 deep: every script in it counts as runtime code$/);
+});
+
+test('a package reached through two loaded packages lists both as its evidence', (t) => {
+  const dir = tempProject(t);
+  const root = { name: 'app', dependencies: { a: '1.0.0', b: '1.0.0' } };
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(root));
+  writeFileSync(join(dir, 'index.js'), "require('a');\nrequire('b');\n");
+  const packages = {
+    '': root,
+    'node_modules/a': { version: '1.0.0', dependencies: { c: '1.0.0' } },
+    'node_modules/b': { version: '1.0.0', dependencies: { c: '1.0.0' } },
+    'node_modules/c': { version: '1.0.0' },
+  };
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ name: 'app', lockfileVersion: 3, packages }));
+  const project = loadProject(dir);
+  const reached = resolveImports(project, findImports(dir, { names: new Set(['a', 'b']), listed: project.listed }));
+  const found = classify(project.installs.find((i) => i.name === 'c'), reached);
+  assert.equal(found.level, 'via-imported');
+  assert.deepEqual([...found.evidence].sort(), ['via a (index.js:1)', 'via b (index.js:2)']);
+});
+
+test('a node config file that is not valid JSON is listed as unread, and a valid one is not', (t) => {
+  const dir = tempProject(t);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', scripts: { start: 'node --experimental-config-file=node.json app.js' } }));
+  writeFileSync(join(dir, 'app.js'), '\n');
+  writeFileSync(join(dir, 'node.json'), '{ not json');
+  assert.deepEqual(findImports(dir).unread, [{ file: 'node.json', reason: 'not read (not valid JSON)' }]);
+  writeFileSync(join(dir, 'node.json'), '{"nodeOptions":{}}');
+  assert.deepEqual(findImports(dir).unread, []);
 });

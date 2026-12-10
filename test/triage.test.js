@@ -228,6 +228,43 @@ test('a failed lookup for a candidate target fails the scan', async () => {
   );
 });
 
+test('the gate threshold is the lowest priority that fails: --fail-on P2 passes on P3 findings, --fail-on P3 fails on them', () => {
+  const result = (...priorities) => ({ findings: priorities.map((priority) => ({ priority })) });
+  for (const [priorities, failOn, fails] of [
+    [['P3'], 'P1', false], [['P3'], 'P2', false], [['P3'], 'P3', true], [['P2'], 'P1', false], [['P2'], 'P2', true],
+    [['P2', 'P3'], 'P1', false], [['P1'], 'P3', true], [[], 'P3', false],
+  ]) assert.equal(gateFails(result(...priorities), failOn), fails, `${priorities} --fail-on ${failOn}`);
+});
+
+test('mapLimit starts no new call after one has failed', async () => {
+  const started = [];
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const run = mapLimit([1, 2, 3, 4, 5], 2, async (n) => {
+    started.push(n);
+    if (n === 1) throw new Error('boom'); // call 2 is still in flight when this one fails
+    if (n === 2) await held;
+    return n;
+  });
+  await assert.rejects(run, /boom/);
+  release(); // the in-flight call finishes; its worker must not start item 3
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(started, [1, 2]);
+});
+
+test('triage never sends an empty advisory lookup while checking upgrade targets', async () => {
+  const queries = [];
+  // The registry reports an advisory that starts above the target, so the round adds one but the target stays.
+  const later = { ghsa: 'GHSA-test-later', title: 'Starts above the target', severity: 'high', vulnerableVersions: '>=9.0.0', url: 'x', cwe: [], cvss: 7 };
+  const advisoryLookup = async (installs) => {
+    queries.push(installs.length);
+    return installs.some((i) => i.name === 'parser' && i.version === '1.0.3') ? { ...ADVISORIES, parser: [...ADVISORIES.parser, later] } : ADVISORIES;
+  };
+  await triage(FIXTURE, { advisoryLookup, versionLookup: lookups.versionLookup });
+  assert.ok(queries.length >= 2, `${queries}`);
+  assert.ok(queries.every((n) => n > 0), `lookup sizes: ${queries}`);
+});
+
 test('mapLimit keeps input order and never runs more than the limit at once', async () => {
   let active = 0;
   let peak = 0;

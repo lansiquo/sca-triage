@@ -99,6 +99,28 @@ test('severity lookup ignores Object.prototype names', () => {
   assert.equal(severityRank('__proto__'), 0);
 });
 
+test('severities rank info < low < moderate < high < critical, each step distinct', () => {
+  const ranks = ['info', 'low', 'moderate', 'high', 'critical'].map(severityRank);
+  assert.deepEqual(ranks, [0, 1, 2, 3, 4]);
+});
+
+test('a version listing that is not an object with a versions object fails the scan, and scoped names are requested by their scope', async (t) => {
+  const saved = process.env.SCA_TRIAGE_REGISTRY;
+  t.after(() => { if (saved === undefined) delete process.env.SCA_TRIAGE_REGISTRY; else process.env.SCA_TRIAGE_REGISTRY = saved; });
+  for (const body of ['{}', '{"name":"x"}', '{"versions":[]}', '{"versions":"1.0.0"}', '{"versions":null}', '[]', 'null']) {
+    await withServer([{ status: 200, body }], async (url) => {
+      process.env.SCA_TRIAGE_REGISTRY = url;
+      await assert.rejects(fetchVersions('x'), /has no versions object/, body);
+    });
+  }
+  const paths = [];
+  await withServer((req) => { paths.push(req.url); return { status: 200, body: '{"versions":{"1.0.0":{}}}' }; }, async (url) => {
+    process.env.SCA_TRIAGE_REGISTRY = url;
+    assert.deepEqual(await fetchVersions('@scope/pkg'), ['1.0.0']);
+  });
+  assert.deepEqual(paths, ['/@scope%2Fpkg']);
+});
+
 // A local server that answers each request with the next scripted response, or with what
 // `responses(req)` returns when it is a function.
 async function withServer(responses, fn) {
