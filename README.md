@@ -51,7 +51,7 @@ sca-triage --version
 
 ## Safety
 
-- `scan` and `plan` write only the report files you name (`--markdown`, `--sbom`, `--vex` and any other output option `--help` lists; an existing file at that path is overwritten) and change nothing else. `fix` edits your project: run it on a clean git tree.
+- `scan` and `plan` write only the report files you name (`--markdown`, `--sbom`, `--vex` and any other output option `--help` lists; an existing file at that path is overwritten) and change nothing else. `fix` edits your project and runs its `npm test` with your permissions: run it on a clean git tree, and only on projects you trust.
 - Installs run with `--ignore-scripts`.
 - Zero findings means none known today, not a certification.
 

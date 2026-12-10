@@ -263,7 +263,8 @@ is nested more than 64 levels deep, or isn't an OSV record.
 
 ## Fix your project
 
-`fix` edits your project and runs its `npm test` before and after upgrading. Start from a clean git
+`fix` edits your project and runs its `npm test` before and after upgrading. The tests run with your
+permissions, as the user who started `fix`, and can do anything that user can. Start from a clean git
 working tree, and use it only on projects you trust.
 
 1. **Preview.** `npx sca-triage plan .` lists each upgrade and changes nothing. `fix --dry-run`
