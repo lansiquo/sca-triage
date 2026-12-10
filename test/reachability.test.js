@@ -841,3 +841,13 @@ test('a package reached through two loaded packages lists both as its evidence',
   assert.equal(found.level, 'via-imported');
   assert.deepEqual([...found.evidence].sort(), ['via a (index.js:1)', 'via b (index.js:2)']);
 });
+
+test('a node config file that is not valid JSON is listed as unread, and a valid one is not', (t) => {
+  const dir = tempProject(t);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', scripts: { start: 'node --experimental-config-file=node.json app.js' } }));
+  writeFileSync(join(dir, 'app.js'), '\n');
+  writeFileSync(join(dir, 'node.json'), '{ not json');
+  assert.deepEqual(findImports(dir).unread, [{ file: 'node.json', reason: 'not read (not valid JSON)' }]);
+  writeFileSync(join(dir, 'node.json'), '{"nodeOptions":{}}');
+  assert.deepEqual(findImports(dir).unread, []);
+});

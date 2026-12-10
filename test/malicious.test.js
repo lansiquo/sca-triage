@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { triage } from '../src/triage.js';
-import { loadMaliciousAdvisories, matchMalicious, MAX_ADVISORY_BYTES, MAX_ADVISORY_DEPTH } from '../src/malicious.js';
+import { checkStructure, loadMaliciousAdvisories, matchMalicious, MAX_ADVISORY_BYTES, MAX_ADVISORY_DEPTH } from '../src/malicious.js';
 import { formatTable, formatMarkdown } from '../src/report.js';
 
 const ADVISORIES = fileURLToPath(new URL('./fixtures/malicious/advisories', import.meta.url));
@@ -184,4 +184,10 @@ test('the section is absent without the option and says so when nothing matches'
   assert.doesNotMatch(formatTable(base) + formatMarkdown(base, null), /Malicious/);
   assert.match(formatTable({ ...base, malicious: [] }), /^Malicious packages: no installed copy matches the advisories\.$/m);
   assert.match(formatMarkdown({ ...base, malicious: [] }, null), /_No installed copy matches the malicious-package advisories\._/);
+});
+
+test('duplicate-key checking reads an escaped quote inside a key as part of the key', () => {
+  assert.doesNotThrow(() => checkStructure('{"a\\"b":1,"a\\"c":2}'));
+  assert.throws(() => checkStructure('{"a\\"b":1,"a\\"b":2}'), /^Error: duplicate key "a"b"$/);
+  assert.throws(() => checkStructure('{"a\\\\":1,"a\\\\":2}'), { message: 'duplicate key "a\\"' });
 });

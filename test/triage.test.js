@@ -238,10 +238,17 @@ test('the gate threshold is the lowest priority that fails: --fail-on P2 passes 
 
 test('mapLimit starts no new call after one has failed', async () => {
   const started = [];
-  const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
-  await assert.rejects(mapLimit([1, 2, 3, 4, 5], 2, async (n) => { started.push(n); if (n === 1) throw new Error('boom'); await pause(); return n; }), /boom/);
-  await pause();
-  await pause();
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const run = mapLimit([1, 2, 3, 4, 5], 2, async (n) => {
+    started.push(n);
+    if (n === 1) throw new Error('boom'); // call 2 is still in flight when this one fails
+    if (n === 2) await held;
+    return n;
+  });
+  await assert.rejects(run, /boom/);
+  release(); // the in-flight call finishes; its worker must not start item 3
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(started, [1, 2]);
 });
 
