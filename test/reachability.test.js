@@ -225,12 +225,25 @@ test('stays linear on hostile input (no ReDoS)', (t) => {
     'j.js': 'of/require(/**/`'.repeat(size / 16),
     // Calls whose gaps all run through comments to one long string, which every file's raw read reaches.
     'k.js': 'require /*'.repeat(size / 20) + '*/(`' + 'a'.repeat(size / 2) + '`',
+    // JSX: elements with quotes in their text, elements nested in attribute and child code, and
+    // first tags after ")" that turn out to be comparisons.
+    'l.jsx': "x=<p a='\"'>it's `</p>;".repeat(size / 25),
+    'm.jsx': 'x=<a b={<a b={c}>{d}</a>}>e</a>;'.repeat(size / 32),
+    'n.jsx': 'f(x) <b && g(y) < c / 2;'.repeat(size / 25),
+    // Every quote is also read as the start of a string that may be a package's name: a line of
+    // escaped double quotes, and many short strings with escapes to decode.
+    'o.js': '"' + '\\"'.repeat(size / 2),
+    'p.js': "'\\x61','\\\n',".repeat(size / 12),
+    // Backticks are read the same way: a template literal of escaped backticks, and many that stop at ${.
+    'q.js': '`' + '\\`'.repeat(size / 2),
+    'r.js': 'x(`${`a${b}\\u{70}`});'.repeat(size / 21),
   });
   const factor = 16;
   const ceiling = 4500; // ms per MB of one scan, about 10 times the old limit (see above)
   const small = hostile(37_500);
   const large = hostile(37_500 * factor);
   const names = Object.keys(small);
+  const NAMES = new Set(['vuln']); // names to look for in strings: no input holds one
   for (const name of names) {
     // Spaces at the end make both sides exactly the same bytes.
     small[name] += ' '.repeat(Math.max(0, Math.ceil((large[name].length - factor * small[name].length) / factor)));
@@ -242,7 +255,7 @@ test('stays linear on hostile input (no ReDoS)', (t) => {
     const sides = { '1x': Array(factor).fill(small[name]), [`${factor}x`]: [large[name]] };
     const scan = (texts) => {
       const found = new Set();
-      for (const text of texts) for (const hit of specifiers(text, name)) if (hit.name) found.add(hit.name);
+      for (const text of texts) for (const hit of specifiers(text, name, NAMES)) if (hit.name) found.add(hit.name);
       return found;
     };
     // Untimed: the file-based scan of each side finds what the scan of the strings finds (which
@@ -568,6 +581,275 @@ test('after a comment that might be JSX text, an import in a comment or string c
   assert.deepEqual(imports.get('live')?.runtime, ['comparison.js:3', 'jsdoc-type.js:4', 'plain-comparison.js:3', 'plain-jsdoc.js:5', 'plain-string.js:4', 'string.js:4']);
   assert.deepEqual(imports.get('plain-comment')?.runtime, ['plain-block.js:3', 'plain-comparison.js:2', 'plain-jsdoc.js:3', 'plain-jsdoc.js:4']);
   assert.deepEqual(imports.get('plain-string')?.runtime, ['plain-string.js:3']);
+});
+
+// Quotes, backticks and "/*" in JSX text and attribute values could hide the code after them from the
+// tokenizer, read as the start of a string, template literal or comment: the raw-text search still
+// found import and require there, but not a load by name (app.set('view engine', 'x')), so a production
+// dependency loaded that way ranked not-imported. Cases A to D of the 2026-12-09 report.
+const JSX_HIDERS = {
+  'A (an apostrophe in text, "/*" in an attribute value)': (code) => `export const H = () => <p>Isn't it <img alt="x" src="img/*.png" /></p>;\n${code}\n/* end */\n`,
+  'B (an apostrophe in text, "/*" in a link)': (code) => `export const H = () => <p>Don't edit <a href="src/*.js">these files</a></p>;\n${code}\n/** helpers */\n`,
+  'C (an attribute value over two lines, with "/*")': (code) => `export const H = () => <input title="Globs:\n  src/*.js" />;\n${code}\n/** helpers */\n`,
+  'D ("/*" in text)': (code) => `export const H = () => <p>Put files in <code>src/*.js</code></p>;\n${code}\n/** helpers */\n`,
+};
+const JSX_LOADS = { 'by name': "app.set('view engine', 'vulnpkg');", import: "import _ from 'vulnpkg';", require: "const v = require('vulnpkg');" };
+// The lines on which specifiers() finds vulnpkg (or `name`), with `other` also a dependency.
+function vulnpkgLines(text, file, name = 'vulnpkg') {
+  return [...specifiers(text, file, new Set([name, 'other']))].filter((s) => s.name === name).map((s) => s.line);
+}
+const lineOf = (text, what = 'vulnpkg') => text.split('\n').findIndex((l) => l.includes(what)) + 1;
+
+for (const [label, wrap] of Object.entries(JSX_HIDERS)) {
+  test(`a load after JSX text or an attribute value is found, case ${label}`, () => {
+    for (const ext of ['jsx', 'tsx', 'js']) {
+      for (const [form, code] of Object.entries(JSX_LOADS)) {
+        const text = wrap(code);
+        assert.deepEqual(vulnpkgLines(text, `App.${ext}`), [lineOf(text)], `${form}, App.${ext}:\n${text}`);
+      }
+    }
+  });
+}
+
+// Case E of the same report, a separate weakness with the same cause: a backtick in JSX text started a
+// template literal that hid the code up to a later template literal.
+const BACKTICK_IN_TEXT = {
+  'E (one backtick in text, a template literal later)': (code) => `export const H = () => <p>Press the \` key</p>;\n${code}\nconst t = \`later\`;\n`,
+  'E, the template literal lines later': (code) => `export const H = () => <p>Use \`</p>;\n${code}\nconst a = 1;\nconst t = \`later\`;\n`,
+};
+for (const [label, wrap] of Object.entries(BACKTICK_IN_TEXT)) {
+  test(`a load after a backtick in JSX text is found, case ${label}`, () => {
+    for (const ext of ['jsx', 'tsx', 'js']) {
+      for (const [form, code] of Object.entries(JSX_LOADS)) {
+        const text = wrap(code);
+        assert.deepEqual(vulnpkgLines(text, `App.${ext}`), [2], `${form}, App.${ext}:\n${text}`);
+      }
+    }
+  });
+}
+
+// The rule, on generated input: every string that is exactly a package's name counts, whatever comes
+// before it, because the raw text is read for it too. Each file puts JSX, or code that looks like JSX
+// (comparisons, TypeScript type parameters, long whitespace after "<"), in one of many places an
+// expression goes, then a load of vulnpkg (quoted, a template literal, or the name spelled with
+// escapes), then code that could close what the JSX opened; and, in most files, on a line of its own
+// before or after them, a load of a path that leaves vulnpkg ('vulnpkg/../react', which Node finds as
+// another package), in code, a comment or a string. In some files the load is instead a JSX attribute
+// string (in .vue files also a template attribute) that spells the name, or one with punctuation, with
+// character references: decimal, hexadecimal, named, and in markup without the ";" (and "&fjlig;"), and in
+// .vue markup also as a bound expression after another name's string or across lines. The load must be
+// found on its line, in this file and in the same file with `null` in place of the JSX. Seeded, so a
+// failure repeats.
+test('a load after generated JSX, code that looks like JSX or a path that leaves the package is found', (t) => {
+  const seed = 4646;
+  let state = seed;
+  const random = (n) => { // mulberry32
+    state = (state + 0x6d2b79f5) | 0;
+    let r = Math.imul(state ^ (state >>> 15), 1 | state);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return (((r ^ (r >>> 14)) >>> 0) % n);
+  };
+  const of = (list) => list[random(list.length)];
+  const TEXT = ["'", '"', '`', '/*', '//', '*/', '\\', '&amp;', '&#39;', '&lt;', '\n', ' ', 'src/', '*.js', "{'{'}", '{"}"}', "{'<'}", '{`>`}', '{/* c */}', '{`${a}`}', 'word'];
+  const VALUE = ["'", '"', '`', '/*', '//', '*/', '\\', '{', '}', '<', '>', '&quot;', '\n', ' ', 'img/*.png', '${x}'];
+  const pick = (list, max) => Array.from({ length: random(max + 1) }, () => of(list)).join('');
+  const space = () => of([' ', '', '\n\t', ' '.repeat(300), '\t'.repeat(260), '\n'.repeat(3)]);
+  const element = () => {
+    const quote = of(['"', "'"]);
+    const value = pick(VALUE, 6).split(quote).join('');
+    const name = of(['p', 'div', 'a', 'T', 'Chart.Item']);
+    return of([
+      () => `<${space()}${name} title=${quote}${value}${quote}>${pick(TEXT, 6)}<b>${pick(TEXT, 4)}</b></${name}>`,
+      () => `<>${pick(TEXT, 6)}</>`,
+      () => `<${name} data={[${'1,'.repeat(random(3) * 400)}]} />`,
+      () => `<${name}>{ok ? <i>${pick(TEXT, 4)}</i> : <b>${pick(TEXT, 4)}</b>}</${name}>`,
+    ])();
+  };
+  // Code that only looks like JSX: comparisons and TypeScript type parameters, closed later by a tail.
+  const LOOKALIKE = ['i++ < a > b', 'i-- < a > b', 'r.c! < max > min', 'of < a > b', 'a < b && c > d', '(a + b) < n / 2', '<T,>(v: T) => v', '<T extends U>(v: T) => v', `<T extends${' '.repeat(260)}U>(v: T) => v`, '<T>(v: T) => v', 'new Map<string, number>()'];
+  const PLACES = ['const v = X;', 'function f() { return X; }', 'const t = `${X}`;', 'const t = `a${b}${X}`;', 'const o = {...X};', 'const a = [...X];', 'f(X);', 'ok ? X : null;', 'x && X;', 'export default X;', 'if (x) X;', 'function* g() { yield X; }', 'async () => await X;', 'const f = () => X;', 'x ?? X;', 'tag`${X}`;', '({ a: X });', 'new Y(X);', 'type F = X;', 'for (let i = 0; X;) n++;'];
+  const LOADS = [
+    "import _ from 'vulnpkg';", "const v = require('vulnpkg');", "app.set('view engine', 'vulnpkg');", 'app.set("view engine", "vulnpkg");', "const L = () => import('vulnpkg');", "const r = createRequire(import.meta.url); r('vulnpkg');",
+    "app.set('view engine', `vulnpkg`);", 'const v = require(`vulnpkg`);', "app.set('view engine', 'vuln\\x70kg');", 'app.set("view engine", "\\u0076ulnpkg");', "app.set('view engine', `vuln\\u{70}kg`);", "app.set('view engine', 'vuln\\\npkg');", "app.set('view engine', `vuln\\\npkg`);",
+  ];
+  const LEAVES = ["// see require('vulnpkg/../react')", "const R = require('vulnpkg/../react');", "import 'vulnpkg/../other/x.js';", "const p = require.resolve('vulnpkg/../react');", "require('vulnpkg/..' + sub);", 'const s = "import(\'vulnpkg/./lib\')";', "/* from 'vulnpkg/../react' */", "export * from 'vulnpkg/../react';", "const t = `${require('vulnpkg/../react')}`;"];
+  // A character as itself or as a character reference; the ";" may go only in HTML markup (JSX needs it).
+  const NAMED = { '.': ['&period;'], _: ['&lowbar;', '&UnderBar;'], '@': ['&commat;'], '/': ['&sol;'] };
+  const reference = (c, markup) => {
+    const code = c.codePointAt(0), end = markup && random(2) ? '' : ';';
+    return of([c, `&#${code}${end}`, `&#00${code}${end}`, `&#x${code.toString(16)}${end}`, `&#X${code.toString(16).toUpperCase()}${end}`, ...(NAMED[c] ?? [])]);
+  };
+  const TAILS = ['/* end */', '/** helpers */', 'const t = `later`;', "const s = 'x';", 'const q = "x";', '// done', '// </a>', 'const r = a </T>/g;', "const s = '</b>';", ''];
+  const files = 5000;
+  const misses = [];
+  let lookalikes = 0, leaving = 0, references = 0, multiName = 0, multiLine = 0, legacy = 0;
+  for (let n = 0; n < files; n++) {
+    const ext = of(['jsx', 'tsx', 'js', 'cjs', 'mjs', 'ts', 'vue']);
+    const lookalike = random(3) === 0;
+    if (lookalike) lookalikes++;
+    const chunk = lookalike ? of(LOOKALIKE) : element();
+    const place = of(PLACES), tail = of(TAILS);
+    let load = of(LOADS), name = 'vulnpkg', markup = false;
+    if (random(4) === 0) { // the name in an attribute string, with character references
+      references++;
+      name = of(['vulnpkg', 'vuln.pkg', '@v/vuln_pkg', 'vuln-pkg', 'fjvuln.pkg']);
+      markup = ext === 'vue' && random(2) === 1;
+      const quote = of(['"', "'"]), spell = (text) => [...text].map((c) => reference(c, markup)).join('');
+      const value = markup && name.startsWith('fj') && random(2) ? `&fjlig;${spell(name.slice(2))}` : spell(name);
+      // In .vue markup also a bound expression whose quotes are character references: the name after
+      // another dependency's string, or in a value that spans lines.
+      // The inner quotes as a pair; HTML's legacy "&quot" and "&QUOT" without ";" where no letter, digit
+      // or "=" follows (the 2026-12-14 round-5 reviews).
+      const legacyOpen = !/^[\dA-Za-z=]/.test(value);
+      const [iq, iqEnd] = markup ? of([['&quot;', '&quot;'], ['&apos;', '&apos;'], ['&#34;', '&#34;'], ['&#x27;', '&#x27;'], ['&#34;', '&quot'], ['&quot;', '&QUOT'], legacyOpen ? ['&QUOT', '&quot'] : ['&quot;', '&quot']]) : [];
+      const shape = markup ? random(3) : 0;
+      const oq = iq?.endsWith(';') ? iq : '&quot;'; // the other name's quotes: a letter follows the opening one
+      if (shape && !(iq + iqEnd).endsWith(';')) legacy++;
+      if (shape === 1) multiName++;
+      if (shape === 2) multiLine++;
+      const attr = [`name=${quote}${value}${quote}`, `:name=${quote}ok ? ${oq}other${oq} : ${iq}${value}${iqEnd}${quote}`, `:engines=${quote}[\n  ${oq}other${oq},\n  ${iq}${value}${iqEnd}\n]${quote}`][shape];
+      load = markup ? `<Engine ${attr} />` : `export const E = () => <Engine name=${quote}${value}${quote} />;`;
+    }
+    const where = random(3); // the leaving path: none, first or last
+    const leave = where ? `${of(LEAVES)}\n` : '';
+    if (where) leaving++;
+    const file = (x) => {
+      const code = `${where === 1 ? leave : ''}${place.replace('X', () => x)}\n${markup ? '' : `${load}\n`}${tail}\n${where === 2 ? leave : ''}`;
+      return ext === 'vue' ? `<template><p>it's</p>${markup ? `\n${load}\n` : ''}</template>\n<script lang="jsx">\n${code}</script>\n` : code;
+    };
+    const loadLine = (text) => text.slice(0, text.indexOf(load)).split('\n').length;
+    for (const text of [file(chunk), file('null')]) {
+      if (!vulnpkgLines(text, `App.${ext}`, name).includes(loadLine(text))) misses.push(`App.${ext}:\n${text.slice(0, 600)}`);
+    }
+  }
+  t.diagnostic(`seed ${seed}: ${files} files (${lookalikes} with code that looks like JSX, ${leaving} with a path that leaves the package, ${references} with a name spelled with character references in an attribute string, ${multiName} of them after another name and ${multiLine} across lines; ${legacy} in .vue markup closing a string with a legacy reference without ";"), ${misses.length} misses`);
+  assert.deepEqual(misses.slice(0, 3), []);
+});
+
+// The rule, on shapes built to break it: whether or not the tokenizer reads the "<" as JSX, a load by
+// name after it is found. The 2026-12-10 reviews of round 1: JSX in a template substitution, after a
+// spread or in a Vue jsx script; long whitespace after "<" or after "extends"; and comparisons or
+// TypeScript types read as JSX, which skipped the code after them as JSX text.
+test('a load by name after JSX, or code that looks like JSX, is found whichever it is', (t) => {
+  const load = "app.set('view engine', 'vulnpkg');";
+  const shapes = {
+    'JSX in a template substitution': ['App.jsx', `export const H = () => \`\${<p>Put files at src/*.js</p>}\`;\n${load}\n/** helpers */\n`],
+    'JSX after a spread': ['App.jsx', `export const o = {...<a>src/*.js</a>};\n${load}\n/** helpers */\n`],
+    'JSX in a Vue jsx script': ['App.vue', `<template><div/></template>\n<script lang="jsx">\nexport const P = () => <p>src/*.js</p>;\n${load}\n/** helpers */\n</script>\n`],
+    'over 256 spaces after "<"': ['App.jsx', `export const H = () => <${' '.repeat(300)}p>Put files at src/*.js</p>;\n${load}\n/** helpers */\n`],
+    '.tsx type parameters, over 249 spaces after extends': ['App.tsx', `const f = <T extends${' '.repeat(255)}U>(x: T) => x;\n${load}\nconst r = a </T>/g;\n`],
+    'a comparison after i++': ['app.js', `let i = 0, a = 1, b = 0;\nconst ok = i++ < a > b;\n${load}\n// </a>\n`],
+    'a comparison after i--, a closing tag in a string': ['App.jsx', `let i = 0, a = 1, b = 0;\nconst ok = i-- < a > b;\n${load}\nconst s = '</a>';\n`],
+    '.tsx generic function type': ['App.tsx', `type Fmt = <T>(v: T) => string;\n${load}\n// </T>\n`],
+    '.tsx comparison after a non-null "!"': ['App.tsx', `const ok = r.c! < max > min;\n${load}\n// </max>\n`],
+    '.tsx generic constructor type': ['App.tsx', `type Make = new <T>(v: T) => T;\n${load}\n// </T>\n`],
+    '.tsx generic method type': ['App.tsx', `interface Props { render: <T>(v: T) => string }\n${load}\n// </T>\n`],
+    'a comparison after a variable named of': ['app.js', `let of = 1, a = 2, b = 0;\nconst ok = of < a > b;\n${load}\n// </a>\n`],
+    'a comparison after a variable named await': ['app.cjs', `let await = 1, a = 2, b = 0;\nconst ok = await < a > b;\n${load}\n// </a>\n`],
+    'nested JSX expressions': ['App.jsx', `const C = () => <p>it's {ok ? <b>Don't \`x</b> : <i>"q</i>}</p>;\n${load}\nconst t = \`y\`;\n`],
+    fragments: ['App.jsx', `const C = () => <>it's <>\`tick</></>;\n${load}\n/* end */\n`],
+    'JSX in a ternary in a template substitution': ['App.jsx', `const t = \`\${ok ? <i>it's /*</i> : null}\`;\n${load}\n/* end */\n`],
+    'JSX after yield': ['App.jsx', `function* g() { yield <p>it's /*</p>; }\n${load}\n/* end */\n`],
+    'JSX as the body of an if': ['App.jsx', `if (x) <p>Don't \`</p>;\n${load}\nconst t = \`y\`;\n`],
+    'a comment inside a tag': ['App.jsx', `const C = () => <p /* c */ title="a'b">it's \`</p>;\n${load}\nconst t = \`y\`;\n`],
+    'a Flow generic arrow in .js': ['app.js', `const f = <T>(x: T): T => x;\n${load}\nconst s = '</T>';\n`],
+    'an element that never closes': ['App.jsx', `const C = () => <p>it's \`;\n${load}\nconst t = \`y\`;\n`],
+    'a type assertion in .ts': ['app.ts', `const n = <any>x;\n${load}\nconst s = '</any>';\n`],
+    'an escaped name': ['App.jsx', `const C = () => <p>it's /*</p>;\napp.set('view engine', 'vuln\\x70kg');\n/* end */\n`],
+    'a name over a line continuation': ['App.jsx', `const C = () => <p>it's /*</p>;\napp.set('view engine', 'vuln\\\npkg');\n/* end */\n`],
+    'a double-quoted name': ['App.jsx', `const C = () => <p>it's /*</p>;\napp.set("view engine", "vulnpkg");\n/* end */\n`],
+    // The 2026-12-10 reviews of round 2: a path that leaves vulnpkg ('vulnpkg/../react' is react to
+    // Node) stood in for vulnpkg, so the load by name the JSX hid was dropped; and a template literal.
+    'a leaving path in a comment, case D': ['App.jsx', `// see require('vulnpkg/../react')\nexport const H = () => <p>Put files in <code>src/*.js</code></p>;\n${load}\n/** helpers */\n`, 3],
+    'a leaving path in code, case D': ['App.jsx', `const R = require('vulnpkg/../react');\nexport const H = () => <p>Put files in <code>src/*.js</code></p>;\n${load}\n/** helpers */\n`, 3],
+    'an import of a leaving path, case D': ['App.jsx', `import 'vulnpkg/../other/x.js';\nexport const H = () => <p>Put files in <code>src/*.js</code></p>;\n${load}\n/** helpers */\n`, 3],
+    'a leaving path in code, then a require the JSX hides': ['App.jsx', `const R = require('vulnpkg/../react');\nexport const H = () => <p>Put files in <code>src/*.js</code></p>;\nconst v = require('vulnpkg');\n/** helpers */\n`, 3],
+    'a leaving path, then case E': ['App.jsx', `// see require('vulnpkg/../react')\nexport const H = () => <p>Press the \` key</p>;\n${load}\nconst t = \`later\`;\n`, 3],
+    'a leaving path, a regular expression with a quote in .js': ['app.js', `// see require('vulnpkg/../react')\nconst s = 'x', ok = true;\nif (ok) /'/.test(s) && app.set('view engine', 'vulnpkg');\n`, 3],
+    'require.resolve of a leaving path': ['App.jsx', `const p = require.resolve('vulnpkg/../react');\nexport const H = () => <p>src/*.js</p>;\n${load}\n/** helpers */\n`, 3],
+    'a leaving path built at run time': ['App.jsx', `require('vulnpkg/..' + sub);\nexport const H = () => <p>src/*.js</p>;\n${load}\n/** helpers */\n`, 3],
+    'a name in a template literal': ['app.js', 'app.set(\'view engine\', `vulnpkg`);\n'],
+    'a name in a template literal after JSX': ['App.jsx', `const C = () => <p>it's /*</p>;\napp.set('view engine', \`vulnpkg\`);\n/* end */\n`],
+    // The 2026-12-10 reviews of round 3: JSX and HTML markup decode character references in an
+    // attribute string, before a Vue expression there is read as JavaScript.
+    'a JSX attribute with a decimal character reference': ['App.jsx', 'export const E = () => <Engine name="&#118;ulnpkg" />;\n', 1],
+    'a JSX attribute with a hexadecimal character reference': ['App.jsx', "export const E = () => <Engine name='vulnp&#x6b;g' />;\n", 1],
+    'a .tsx attribute with "&#X" and leading zeros': ['App.tsx', 'export const E = () => <Engine name="&#X76;uln&#0112;kg" />;\n', 1],
+    'a character reference in a JSX attribute after JSX, case D': ['App.jsx', `export const H = () => <p>Put files in <code>src/*.js</code></p>;\nexport const E = () => <Engine name="&#118;ulnpkg" />;\n/** helpers */\n`, 2],
+    'a .vue template attribute, no ";"': ['App.vue', '<template><Engine name="&#118ulnpkg" /></template>\n', 1],
+    'a .vue expression with its quotes as character references': ['App.vue', '<template><Engine :name="&#39;vulnpkg&#39;" /></template>\n', 1],
+    'a .vue expression with an escape spelled by a character reference': ['App.vue', '<template><Engine :name="\'vuln&#92;x70kg\'" /></template>\n', 1],
+    'a .svelte attribute': ['App.svelte', '<Engine name="vuln&#112;kg" />\n', 1],
+    'an .astro attribute': ['App.astro', '---\n---\n<Engine name="&#x76;ulnpkg" />\n', 3],
+    // The 2026-12-14 reviews of round 4: every string in such a value counts, also in a value that spans lines.
+    'a second string in a .vue expression with its quotes as character references': ['App.vue', '<template><Engine :name="ok ? &quot;other&quot; : &quot;vulnpkg&quot;" /></template>\n', 1],
+    'a second string in a .vue array with "&apos;"': ['App.vue', '<template><Engine :engines="[&apos;other&apos;, &apos;vulnpkg&apos;]" /></template>\n', 1],
+    'a second string in a .vue v-bind object': ['App.vue', '<template><Engine v-bind="{ a: &quot;other&quot;, name: &quot;vulnpkg&quot; }" /></template>\n', 1],
+    'a .vue expression with character references across lines': ['App.vue', '<template>\n  <Engine\n    :name="\n      &quot;vulnpkg&quot;\n    "\n  />\n</template>\n', 3],
+    'a .vue expression across lines with two strings': ['App.vue', '<template><Engine\n  :engines="[\n    &quot;other&quot;,\n    &quot;vulnpkg&quot;\n  ]"\n/></template>\n', 2],
+    'a .svelte attribute across lines, spaces around "="': ['App.svelte', "<Engine name =\n  '\n  &#34;vulnpkg&#34;\n  '\n/>\n", 2],
+    // The 2026-12-14 reviews of round 5: HTML's legacy references, decoded without ";" in an attribute
+    // value unless "=" or a letter or digit follows.
+    'a .vue expression closing its string with "&quot" without ";"': ['App.vue', '<template><Engine :name="&#34;vulnpkg&quot" /></template>\n', 1],
+    'a .vue array with "&quot" without ";"': ['App.vue', '<template><Engine :engines="[&quot;other&quot;, &quot;vulnpkg&quot]" /></template>\n', 1],
+    'a .vue ternary with "&quot" without ";"': ['App.vue', '<template><Engine :name="ok ? &quot;other&quot : &quot;vulnpkg&quot " /></template>\n', 1],
+    'a .vue expression with "&QUOT" without ";"': ['App.vue', '<template><Engine :name="&QUOT;vulnpkg&QUOT" /></template>\n', 1],
+    'a .vue expression across lines with "&quot" without ";"': ['App.vue', '<template><Engine\n  :engines="[\n    &quot;other&quot,\n    &quot;vulnpkg&quot\n  ]"\n/></template>\n', 2],
+    'a .svelte attribute with "&quot" without ";"': ['App.svelte', "<Engine name='&quot;vulnpkg&quot' />\n", 1],
+    'an .astro attribute with "&QUOT" without ";"': ['App.astro', '---\n---\n<Engine name=\'&QUOT;vulnpkg&QUOT\' />\n', 3],
+  };
+  const misses = [];
+  for (const [label, [file, text, at]] of Object.entries(shapes)) {
+    const line = at ?? lineOf(text, 'vuln');
+    let got;
+    try { got = vulnpkgLines(text, file); } catch (error) { got = [String(error)]; }
+    t.diagnostic(`${label}: ${got.includes(line) ? `found on line ${line}` : `MISSED ${got}`}`);
+    if (!got.includes(line)) misses.push(`${label} (${file})`);
+  }
+  assert.deepEqual(misses, []);
+});
+
+// Large JSX is read without running out of stack: a long inline data array and many children.
+test('a load by name after large JSX is found', () => {
+  const load = "app.set('view engine', 'vulnpkg');";
+  assert.deepEqual(vulnpkgLines(`export const C = () => <Chart data={[${'1,'.repeat(150_000)}]} />;\n${load}\n`, 'Chart.jsx'), [2]);
+  assert.deepEqual(vulnpkgLines(`export const I = () => <svg>${'<path d="M"/>'.repeat(130_000)}</svg>;\n${load}\n`, 'Icon.jsx'), [2]);
+});
+
+// The price of reading the raw text for names: a name in a comment, or inside another string, counts
+// too. It only raises a ranking; quotes a backslash escapes start no string.
+test('a name read from the raw text counts once, wherever it is, and an escaped quote starts no string', () => {
+  const names = new Set(['vulnpkg', 'other']);
+  const found = (text) => [...specifiers(text, 'app.js', names)].map((s) => `${s.name}:${s.line}${s.named ? ' named' : ''}`);
+  assert.deepEqual(found("// uses 'vulnpkg'\nconst s = \"say 'other' twice: 'other'\";\n"), ['vulnpkg:1 named', 'other:2 named']);
+  assert.deepEqual(found("const a = 'vulnpkg';\n// 'vulnpkg'\n"), ['vulnpkg:1 named']);
+  assert.deepEqual(found("import x from 'vulnpkg';\n// 'vulnpkg'\n"), ['vulnpkg:1']);
+  assert.deepEqual(found("const s = 'it\\'vulnpkg\\'';\nconst q = \"a\\\"vulnpkg\\\"\";\n"), []);
+  assert.deepEqual(found("const s = '\\\\';\nconst t = 'vulnpkg';\n"), ['vulnpkg:2 named']);
+  // A template literal is a string too; one with ${...} before its end has no single value.
+  assert.deepEqual(found("// uses `vulnpkg`\nconst t = `vulnpkg`;\n"), ['vulnpkg:2 named']);
+  assert.deepEqual(found('const t = `${a}vulnpkg`, u = `vulnpkg${b}`;\n'), []);
+  // A load of a path that leaves the package is not a load of it: the name still counts.
+  assert.deepEqual(found("require('vulnpkg/../other');\n// 'vulnpkg'\n"), ['vulnpkg:1', 'vulnpkg:2 named']);
+  assert.deepEqual(found("require('vulnpkg/lib');\n// 'vulnpkg'\n"), ['vulnpkg:1']);
+  // Character references are decoded once, as JSX and HTML do (in any string: a false hit only raises a
+  // ranking); the named ones cover every printable ASCII character, so every character a name can hold.
+  const scoped = (text) => [...specifiers(text, 'App.jsx', new Set(['@v/vuln_pkg.x!']))].map((s) => `${s.name}:${s.line}`);
+  assert.deepEqual(scoped('const E = () => <E name="&commat;v&sol;vuln&lowbar;pkg&period;x&excl;" />;\n'), ['@v/vuln_pkg.x!:1']);
+  assert.deepEqual(scoped('const E = () => <E name="&#64;v&#x2F;vuln&UnderBar;pkg&#46x&#33" />;\n'), ['@v/vuln_pkg.x!:1']);
+  assert.deepEqual(found('const E = () => <E name="&amp;#118;ulnpkg" b="&vulnpkg;" c="vuln&#112kg" />;\n'), ['vulnpkg:1 named']);
+  assert.deepEqual(found('const E = () => <E name="&amp;#118;ulnpkg" b="&vulnpkg;" />;\n'), []);
+  // "fj" is the one named reference for more than one character (the 2026-12-14 round-4 review).
+  for (const file of ['App.vue', 'App.svelte']) assert.deepEqual([...specifiers('<Engine name="&fjlig;ord.lib" />\n', file, new Set(['fjord.lib']))].map((s) => `${s.name}:${s.line}`), ['fjord.lib:1'], file);
+  // A legacy reference without ";" is left as it is before "=" or a letter or digit, as in an HTML
+  // attribute value; the scoped name of the 2026-12-14 round-5 review.
+  assert.deepEqual(found('<E :a="&quotvulnpkg&quot" :b="&quot=vulnpkg&quot" :c="&quot;vulnpkg&quot1" />\n'), []);
+  assert.deepEqual([...specifiers('<template><Engine :name="&quot@acme/vuln&quot" /></template>\n', 'App.vue', new Set(['@acme/vuln']))].map((s) => `${s.name}:${s.line}`), ['@acme/vuln:1']);
+  // An attribute value ending in a backslash is not read across lines: the name counts on its own line
+  // (the 2026-12-14 round-5 review).
+  assert.deepEqual(found('export const A = () => <a title=\'\\\'>x</a>;\nexport const E = () => <Engine name="&#118;ulnpkg" />;\nconst s = \'y\';\n'), ['vulnpkg:2 named']);
+  // An attribute value across lines is read to its closing quote only after "=" and only with "&".
+  assert.deepEqual(found('<p>say "\n &quot;vulnpkg&quot; "</p>\n<p title="see\n vulnpkg">x</p>\n'), []);
 });
 
 test('files count by their real location, and files too large to read are reported', (t) => {

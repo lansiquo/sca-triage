@@ -257,6 +257,71 @@ function rawHits(text, aliases) {
   return hits;
 }
 
+// The safety net for loads by name, as rawHits is for imports: the tokenizer finds a string that is
+// exactly a package's name (`named`) only where it reads the file correctly, and JSX text can make it
+// misread the code after it. So every ', " and ` in the raw text is also read as the start of a string,
+// as the tokenizer reads one (escapes, line continuations; a template literal spans lines and has no
+// value when a ${ comes before its closing backtick), whatever is before it: in code, JSX, a comment
+// or another string. A false hit (a name in a comment) only raises a ranking. One read per quote would
+// be quadratic on a line of escaped quotes, so a quote the read of an earlier one of the same kind
+// passed over is not read again: it follows a backslash, where no string starts.
+// JSX and HTML markup (.vue, .svelte, .astro) decode character references in an attribute string, in
+// single or double quotes, so such a string with "&" also counts by its value with them decoded, once, as
+// HTML decodes an attribute value (characterReferences: JSX decodes a subset), and by every string in that
+// value, as a Vue expression there is read. An attribute
+// value spans lines in markup, so a quote after "=" with no same quote after it on its line (a backslash
+// escapes nothing there) is also read to the next
+// same quote and, when it holds "&", counts by every string in its decoded value; each such read ends at
+// the next same quote, so the reads stay linear.
+// Returns { name, index } hits in text order.
+function rawNamed(text, names, decode = true) {
+  const hits = [];
+  if (!names.size) return hits;
+  const next = { "'": 0, '"': 0, '`': 0 }; // per quote: where the last read ended
+  const inner = (raw, index) => { for (const hit of rawNamed(characterReferences(raw), names, false)) hits.push({ name: hit.name, index }); };
+  for (const quote = /['"`]/g; quote.exec(text);) {
+    const start = quote.lastIndex - 1, q = text[start];
+    if (start < next[q]) continue;
+    let k = start + 1;
+    for (; k < text.length && text[k] !== q && (q === '`' ? !text.startsWith('${', k) : text[k] !== '\n'); k++) {
+      if (text[k] === '\\') k += text.startsWith('\r\n', k + 1) ? 2 : 1;
+    }
+    next[q] = k;
+    if (text[k] !== q) { // no partner on its line: no string, unless it is a markup attribute value
+      let b = start;
+      while (b > 0 && /\s/.test(text[b - 1])) b--;
+      const end = decode && q !== '`' && text[k] === '\n' && text[b - 1] === '=' && text.lastIndexOf(q, k) === start ? text.indexOf(q, k) : -1;
+      if (end !== -1 && text.slice(start + 1, end).includes('&')) inner(text.slice(start + 1, end), start);
+      continue;
+    }
+    const raw = text.slice(start + 1, k);
+    const value = raw.includes('\\') ? tokens(text, start, 1)[0]?.value : raw;
+    const decoded = decode && q !== '`' && raw.includes('&') ? characterReferences(raw) : raw;
+    const name = names.has(value) ? value : decoded !== raw && names.has(decoded) ? decoded : null;
+    if (name) hits.push({ name, index: start });
+    else if (decoded !== raw) inner(raw, start);
+  }
+  return hits;
+}
+
+// Character references as JSX and HTML decode them: decimal and hexadecimal (with or without the closing
+// ";", which HTML allows and JSX requires; a code point that is no character becomes U+FFFD), and the
+// named ones whose value is printable ASCII, which hold every character a package name can: one character
+// each, and "fj" (HTML's other named references are for other characters). HTML also decodes the legacy
+// named references amp, AMP, lt, LT, gt, GT, quot and QUOT without ";" (the only ones without ";" whose
+// value is printable ASCII); in an attribute value, which is all this decodes, it leaves one as it is when
+// "=" or an ASCII letter or digit follows, so this does too. JSX, which needs ";", decodes neither kind
+// without it, so there these only add hits, which only raise a ranking.
+const NAMED_REFERENCES = new Map([['fjlig', 'fj'], ...'excl! QUOT" quot" num# dollar$ percnt% AMP& amp& apos\' lpar( rpar) ast* midast* plus+ comma, period. sol/ colon: semi; LT< lt< equals= GT> gt> quest? commat@ lbrack[ lsqb[ bsol\\ rbrack] rsqb] Hat^ UnderBar_ lowbar_ DiacriticalGrave` grave` lbrace{ lcub{ VerticalLine| verbar| vert| rbrace} rcub}'
+  .split(' ').map((entry) => [entry.slice(0, -1), entry.slice(-1)])]);
+function characterReferences(text) {
+  return text.replace(/&(?:#(?:(\d+)|[xX]([\da-fA-F]+));?|([A-Za-z]{2,16});|(amp|AMP|lt|LT|gt|GT|quot|QUOT)(?![=A-Za-z\d]))/g, (reference, decimal, hex, name, legacy) => {
+    if (name ?? legacy) return NAMED_REFERENCES.get(name ?? legacy) ?? reference;
+    const code = decimal ? Number(decimal) : parseInt(hex, 16);
+    return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : '\ufffd';
+  });
+}
+
 // In .vue, .svelte and .astro files only <script> blocks, and Astro's leading "---" block,
 // are JavaScript; the rest is HTML, where an apostrophe is just text.
 const SFC_EXT = /\.(?:vue|svelte|astro)$/;
@@ -315,18 +380,26 @@ export function* specifiers(text, file = '', names = new Set()) {
       if (ts[j].value === 'createRequire' && ts[j + 1]?.value === '(') { aliases.add(ts[i].value); break; }
     }
   }
-  const loads = new Set(); // what the tokenizer found, by package name or, for a path, by specifier
+  // A load is known by its package name only when discovery is sure to record it as that package: a
+  // specifier with a "." or ".." part can lead to another package or to files (see leavesPackage in
+  // discovery.js), so it is known by its full text, and it never stands in for the name it starts with.
+  const key = (name, spec) => name && !spec?.split('/').some((p) => p === '.' || p === '..') ? name : spec;
+  const loads = new Set(); // what the tokenizer found, by key
   const nameOf = (t) => t.template ? packageFromTemplate(t.value, t.complete) : packageNameFromSpecifier(t.value);
   const ref = (t, line) => {
     const r = { name: nameOf(t), spec: t.template && !t.complete ? null : t.value, line };
-    loads.add(r.name ?? r.spec);
+    loads.add(key(r.name, r.spec));
     return r;
   };
   const used = new Set(); // string tokens read as import specifiers
+  const found = new Set(); // package names found as strings, and the keys of what only rawHits found
   for (let i = 0; i < ts.length; i++) {
     const t = ts[i];
     if (t.literal) {
-      if (!used.has(i) && !t.template && names.has(t.value)) yield { name: t.value, line: t.line, named: true };
+      if (!used.has(i) && (!t.template || t.complete) && names.has(t.value)) {
+        found.add(t.value);
+        yield { name: t.value, line: t.line, named: true };
+      }
       continue;
     }
     if (aliases.has(t.value) || t.value === 'import') {
@@ -371,8 +444,18 @@ export function* specifiers(text, file = '', names = new Set()) {
   let line = 1, pos = 0;
   for (const hit of rawHits(text, aliases).sort((a, b) => a.index - b.index)) {
     for (; pos < hit.index; pos++) if (text.charCodeAt(pos) === 10) line++;
-    const name = packageNameFromSpecifier(hit.spec);
-    if (!loads.has(name ?? hit.spec)) yield { name, spec: hit.spec, line };
+    const name = packageNameFromSpecifier(hit.spec), known = key(name, hit.spec);
+    if (!loads.has(known)) found.add(known), yield { name, spec: hit.spec, line };
+  }
+  // A string that names a package (see rawNamed), once per package, unless the passes above already
+  // yielded what discovery is sure to record as that package: a string that is its name, or a load by
+  // a key that is its name.
+  line = 1, pos = 0;
+  for (const hit of rawNamed(text, names)) {
+    if (found.has(hit.name) || loads.has(hit.name)) continue;
+    found.add(hit.name);
+    for (; pos < hit.index; pos++) if (text.charCodeAt(pos) === 10) line++;
+    yield { name: hit.name, line, named: true };
   }
 }
 

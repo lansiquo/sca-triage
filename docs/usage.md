@@ -50,7 +50,13 @@ Each finding gets a reachability level. Four count as loaded:
   string.
 - `named`: a string in your runtime or test code is exactly the name of a direct production dependency, as
   Express needs to load a view engine (`app.set('view engine', 'ejs')`), or `package.json` names
-  that dependency (see below).
+  that dependency (see below). The string counts in quotes or as a template literal without `${}`,
+  with escapes, and also in a comment; a string in quotes also counts with its HTML character
+  references decoded, as `.vue`, `.svelte` and `.astro` markup decode them in an attribute (also those
+  HTML allows without `;`, such as `&quot`; JSX decodes fewer), and so does every string in that decoded
+  value (as Vue reads a bound attribute), also when the attribute value spans lines. A name built from pieces (`'web-' + 'lib'`, `` `web-${x}` ``, `.join()`), or
+  written only as text in JSX or in that markup, as an unquoted attribute value in that markup, or
+  with character references in a Vue `{{ }}` interpolation, does not count.
 - `via-imported`: an imported or named dependency pulls it in.
 - `incomplete`: the scan found no load of it, but something it needed was not read or resolved
   (see below), so it can't rule a load out. The finding names what was not read.

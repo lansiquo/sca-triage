@@ -635,6 +635,46 @@ async function rank(t, url, files, path = 'node_modules/web-lib') {
   return seen[0];
 }
 
+// A production dependency that code loads by name, import or require fails the gate whatever else the
+// file holds: a load of a path that leaves the package (web-lib/../parser is parser to Node) in code, a
+// comment or a string does not stand in for it, also when text before the load is misread (JSX text
+// with "/*" or a backtick, a regular expression after ")"); and a name in a template literal counts.
+test('a load of a production dependency fails the gate beside a path that leaves the package, or spelled with character references', async (t) => {
+  const JSX = 'export const H = () => <p>Put files in <code>src/*.js</code></p>;';
+  const NAMED = "app.set('view engine', 'web-lib');";
+  const after = (first, load = NAMED, jsx = JSX) => ({ 'src/App.jsx': `${first}\n${jsx}\n${load}\n/** helpers */\nconst t = \`later\`;\n` });
+  const cases = {
+    'a leaving path in a comment': [after("// see require('web-lib/../parser')"), 'named'],
+    'a require of a leaving path': [after("const R = require('web-lib/../parser');"), 'named'],
+    'an import of a leaving path': [after("import 'web-lib/../other/x.js';"), 'named'],
+    'require.resolve of a leaving path': [after("const p = require.resolve('web-lib/../parser');"), 'named'],
+    'a require of a leaving path built at run time': [after("require('web-lib/..' + sub);"), 'named'],
+    'a require of a leaving path, then a require the JSX hides': [after("const R = require('web-lib/../parser');", "const v = require('web-lib');"), 'imported'],
+    'a leaving path, then a backtick in JSX text': [after("// see require('web-lib/../parser')", NAMED, 'export const H = () => <p>Press the ` key</p>;'), 'named'],
+    'a leaving path, then a regular expression with a quote': [{ 'src/app.js': "// see require('web-lib/../parser')\nconst s = 'x', ok = true;\nif (ok) /'/.test(s) && app.set('view engine', 'web-lib');\n" }, 'named'],
+    'a name in a template literal': [{ 'src/app.js': "app.set('view engine', `web-lib`);\n" }, 'named'],
+    // The 2026-12-10 round-3 reviews: JSX decodes character references in an attribute string.
+    'a JSX attribute with a decimal character reference': [{ 'src/App.jsx': 'export const V = () => <Engine name="web&#45;lib" />;\n' }, 'named'],
+    'a JSX attribute with a hexadecimal character reference': [{ 'src/App.jsx': "export const V = () => <Engine name='web&#x2d;lib' />;\n" }, 'named'],
+    'a .tsx attribute with a character reference': [{ 'src/App.tsx': 'export const V = () => <Engine name="&#119;eb-lib" />;\n' }, 'named'],
+    'a character reference in a JSX attribute after JSX': [after('', 'export const V = () => <Engine name="web&#45;lib" />;'), 'named'],
+    // The 2026-12-14 round-4 reviews: every string in a decoded attribute value, one that spans lines,
+    // and the "fj" named reference.
+    'a second string in a .vue expression with its quotes as character references': [{ 'src/App.vue': '<template><Engine :engines="[&quot;unused-lib&quot;, &quot;web-lib&quot;]" /></template>\n' }, 'named'],
+    'a .vue expression with character references across lines': [{ 'src/App.vue': '<template>\n  <Engine\n    :name="\n      &quot;web-lib&quot;\n    "\n  />\n</template>\n' }, 'named'],
+    'a second string in a .vue ternary, "&apos;"': [{ 'src/App.vue': "<template><Engine :name='ok ? &apos;unused-lib&apos; : &apos;web-lib&apos;' /></template>\n" }, 'named'],
+    'a second string in a .vue v-bind object': [{ 'src/App.vue': '<template><Engine v-bind="{ a: &quot;unused-lib&quot;, name: &quot;web-lib&quot; }" /></template>\n' }, 'named'],
+    // The 2026-12-14 round-5 reviews: HTML's legacy "&quot" and "&QUOT" without ";".
+    'a .vue expression closing its string with "&quot" without ";"': [{ 'src/App.vue': '<template><Engine :name="&#34;web-lib&quot" /></template>\n' }, 'named'],
+    'a second string in a .vue array with "&quot" without ";"': [{ 'src/App.vue': '<template><Engine :e="[&quot;unused-lib&quot;, &quot;web-lib&quot]" /></template>\n' }, 'named'],
+    'a second string in a .vue ternary with "&quot" without ";"': [{ 'src/App.vue': '<template><Engine :name="ok ? &quot;unused-lib&quot : &quot;web-lib&quot " /></template>\n' }, 'named'],
+    'a .vue expression with "&QUOT" without ";" across lines': [{ 'src/App.vue': '<template>\n  <Engine\n    :name="\n      &QUOT;web-lib&QUOT\n    "\n  />\n</template>\n' }, 'named'],
+  };
+  await withRegistry(async (url) => {
+    for (const [label, [files, level]] of Object.entries(cases)) assert.deepEqual((await rank(t, url, files)).got, [1, level, 'P1'], label);
+  });
+});
+
 // The production rule (A-537, A-538): an import or a recognised package name in a test file (a
 // test-named file, or a file in a test folder) counts as a runtime load unless the package is
 // development-only for the project: the nearest package.json to that file lists it only under

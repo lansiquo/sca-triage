@@ -155,6 +155,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   has characters outside printable ASCII, a folder path with invisible characters, a `bin` that
   doesn't map command names to files, `workspaces` that aren't a list of patterns, and a key
   repeated at any depth of a registry response (GHSA-3hpw-xmwr-v8qh)
+- Reachability: a package that code loads by name (a string that is exactly the package's name,
+  as a view engine setting is) could rank below the default gate when the scan misread text earlier
+  in the same file. Every string in a file's raw text, in quotes or a template literal without
+  `${}`, is now also checked for package names (a quoted one also with HTML character references
+  decoded, as JSX and markup attributes are, along with every string inside it, also in a markup
+  attribute value that spans lines), so a misreading earlier in the file no longer hides
+  such a load; a name in a comment now counts too, which can only raise a ranking
+  (GHSA-vgjq-gfc7-fjvv)
 
 ### Known issues
 - Known issue: a workspace or local folder whose name ends in `node_modules` and that holds a
@@ -163,6 +171,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Known issue: a local folder package whose own `name` or `version` has characters outside
   printable ASCII (for example an accented name) stops the scan with exit code 2; the folder's path
   may use any visible characters.
+- Known issue: a package name that code builds from pieces (`'web-' + 'lib'`, a template literal
+  with `${}`, `.join()`), or writes only as text in JSX or in `.vue`, `.svelte` or `.astro` markup,
+  as an unquoted attribute value in that markup, or with character references in a Vue `{{ }}`
+  interpolation, does not count as `named`.
 
 ## [1.3.0] - 2026-11-12
 
