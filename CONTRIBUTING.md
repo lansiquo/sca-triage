@@ -30,10 +30,30 @@ npm run test:pack
   tool from a clone path such as `node sca-triage/bin/sca-triage.js`, every pinned `@vX.Y.Z`
   matches `package.json`, the README usage block matches `--help`, and CHANGELOG.md has an entry
   and a link for the version.
+- `npm test` also runs the generated-input tests (see below).
 - CI runs both on Node.js 20, 22 and 24 on Linux, macOS and Windows. It also runs the GitHub Action
   itself on a clean project and on a vulnerable one.
 - CI also scans the code with [sast-triage](https://github.com/lansiquo/sast-triage): a pull
   request fails only on a P1 finding it adds, and a push to `main` fails on any P1 in a full scan.
+
+### Generated-input tests
+
+`test/fuzz-*.test.js` give each reader of untrusted input that `scan` and `plan` use at least 200
+seeded generated cases in each of four or five classes (malformed, wrong-type, oversize, lookalike,
+and nested for JSON and source readers), and at least 20 of them run as `scan` in a child process.
+They use no dependency. A case passes when the reader
+returns a value or throws an `Error` with a message, never overflows the stack, and finishes
+within 10 seconds. A child process must exit with 0, 1 or 2, not end by a signal, and print no
+stack trace.
+
+- The default seed is the constant 20261203, so two runs generate the same cases. Set
+  `SCA_TRIAGE_FUZZ_SEED` to an integer from 0 to 4294967295 to use another.
+- A failure message starts `<reader>/<class> seed=<n> case=<i>:`. Run
+  `SCA_TRIAGE_FUZZ_SEED=<n> npm test` to generate the same case again.
+- A reader that runs in the test process cannot be interrupted, so its time is checked when it
+  returns; a child process is killed at 10 seconds.
+- `test/fuzz-selfcheck.test.js` runs both checks against stand-in readers that are broken on
+  purpose, so `npm test` fails if a check stops detecting what it is for.
 
 ## Releases
 
