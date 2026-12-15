@@ -1,5 +1,5 @@
 // CycloneDX 1.5 documents built from a scan, without running npm.
-// SBOM: one component per installed copy in the lockfile inventory. Each copy's bom-ref is its
+// SBOM: one component per installed copy in the lockfile inventory, linked local packages included. Each copy's bom-ref is its
 // lockfile path, so two copies of the same package and version (two aliases, or nested copies)
 // stay apart.
 // VEX: the scan's findings as vulnerability statements. Reachability is import-level evidence,
@@ -44,10 +44,10 @@ function document(result, toolVersion, body) {
   };
 }
 
-// Installed copies are the inventory's node_modules entries. Workspace and local folders are
-// the project itself.
+// Components are what the scan checks: the inventory's node_modules entries and the local packages
+// they link to (a "file:" dependency). Workspaces are the project itself.
 export function toCycloneDx(result, toolVersion) {
-  const components = result.inventory.filter((copy) => copy.path.includes('node_modules/')).map(component);
+  const components = result.inventory.filter((copy) => copy.path.includes('node_modules/') || copy.local).map(component);
   return document(result, toolVersion, { components });
 }
 

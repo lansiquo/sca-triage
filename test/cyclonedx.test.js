@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { triage } from '../src/triage.js';
@@ -66,6 +66,31 @@ test('workspace folders are not components; their installed copies are', async (
   assert.ok(bom.components.every((c) => c['bom-ref'].includes('node_modules/')));
 });
 
+// A "file:" dependency on a local folder is checked like an installed copy, so it is a component too:
+// the SBOM lists exactly what the scan sends to the advisory lookup.
+test('the SBOM lists every package the scan checks, linked local packages included', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-sbom-local-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(fixture('project'), dir, { recursive: true });
+  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  pkg.dependencies['corp-kit'] = 'file:vendor/kit';
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg));
+  const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+  lock.packages[''].dependencies['corp-kit'] = 'file:vendor/kit';
+  lock.packages['node_modules/corp-kit'] = { resolved: 'vendor/kit', link: true };
+  lock.packages['vendor/kit'] = { name: 'corp-kit', version: '1.2.3' };
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+  mkdirSync(join(dir, 'vendor', 'kit'), { recursive: true });
+  writeFileSync(join(dir, 'vendor', 'kit', 'package.json'), '{"name":"corp-kit","version":"1.2.3"}');
+  let checked;
+  const result = await triage(dir, { ...offline, advisoryLookup: async (list) => { checked ??= list; return {}; } });
+  const bom = toCycloneDx(result, '0.0.0-test');
+  assertUniqueRefs(bom);
+  assert.deepEqual(bom.components.map((c) => `${c.name}@${c.version}`).sort(), checked.map((c) => `${c.name}@${c.version}`).sort());
+  assert.deepEqual(bom.components.find((c) => c.name === 'corp-kit'), { type: 'library', 'bom-ref': 'vendor/kit', name: 'corp-kit', version: '1.2.3', purl: 'pkg:npm/corp-kit@1.2.3' });
+  assert.deepEqual(result.inventory.filter((i) => i.local).map((i) => i.path), ['vendor/kit']);
+});
+
 // Names and versions come from the lockfile: nothing in them may change a purl's structure.
 test('purl percent-encodes the scope and every untrusted part', () => {
   for (const [name, version, expected] of [
@@ -86,16 +111,23 @@ test('purl percent-encodes the scope and every untrusted part', () => {
 test('hostile lockfile names stay inert in the SBOM, and unversioned copies are listed', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sca-sbom-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const evil = 'lodash\u001b]0;pwned\u0007\n::error::x';
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'p', dependencies: { foo: 'npm:lodash@1.0.0', g: 'github:u/g' } }));
-  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({
-    lockfileVersion: 3,
-    packages: {
-      '': { name: 'p', dependencies: { foo: 'npm:lodash@1.0.0', g: 'github:u/g' } },
-      'node_modules/foo': { name: evil, version: '1.0.0' },
-      'node_modules/g': { resolved: 'git+ssh://git@github.com/u/g.git#abc' },
-    },
-  }));
+  // A name with control characters stops the scan (sca-triage-pr6-H1); the hostile name that can still
+  // arrive is printable ASCII.
+  const evil = 'lodash"]0;pwned<>&\'%0A::error::x';
+  const write = (name) => {
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'p', dependencies: { foo: 'npm:lodash@1.0.0', g: 'github:u/g' } }));
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'p', dependencies: { foo: 'npm:lodash@1.0.0', g: 'github:u/g' } },
+        'node_modules/foo': { name, version: '1.0.0' },
+        'node_modules/g': { resolved: 'git+ssh://git@github.com/u/g.git#abc' },
+      },
+    }));
+  };
+  write('lodash\u001b]0;pwned\u0007\n::error::x');
+  await assert.rejects(sbomOf(dir), /lockfile entry node_modules\/foo: name must be a package name/);
+  write(evil);
   const { bom } = await sbomOf(dir);
   assertUniqueRefs(bom);
   const text = JSON.stringify(bom, null, 2);
@@ -119,12 +151,12 @@ test('hostile lockfiles fail closed or give a valid SBOM', async (t) => {
     [lockWith(`{"version":"1.0.0","extra":[${'0,'.repeat(1000000)}0]}`), null, [['node_modules/x', 'x', '1.0.0']]],
     [lockWith('{"version":"1.0.0","version":"9.9.9"}'), null, [['node_modules/x', 'x', '9.9.9']]], // npm reads it the same way: last key wins
     [lockWith('{"version":"1.0.0"}').replace('"packages"', '"packages":{},"packages"'), null, [['node_modules/x', 'x', '1.0.0']]],
-    [lockWith('{"version":"1.0.0","name":"xÿ"}'), null, [['node_modules/x', 'x�', '1.0.0']], 'latin1'],
+    [lockWith('{"version":"1.0.0","name":"xÿ"}'), /name must be a package name/, null, 'latin1'], // read as "x\ufffd": not printable ASCII
     [lockWith('{"version":"1.0.0"}').replace('node_modules/x"', 'node_modules/../../x"'), /unsupported lockfile path/],
     [lockWith('{"version":"1.0.0"}').replace('node_modules/x"', 'node_modules/x\\\\..\\\\y"'), /unsupported lockfile path/],
     [lockWith('{"version":"1.0.0"}').replace('node_modules/x"', '/etc/node_modules/x"'), /unsupported lockfile path/],
     [lockWith('{"version":"1.0.0"}').replace('node_modules/x"', 'node_modules//x"'), /unsupported lockfile path/],
-    [lockWith('{"version":"1.0.0\\n::error::x"}'), /invalid or missing version/],
+    [lockWith('{"version":"1.0.0\\n::error::x"}'), /version must be printable ASCII/], // was "invalid or missing version"
     ['{"lockfileVersion":3,"packages":', /JSON/],
   ];
   for (const [i, [text, error, components, encoding = 'utf8']] of cases.entries()) {
@@ -224,7 +256,7 @@ test('VEX: every reachability level is in_triage with no justification, and the 
   const { result } = await vexOf(fixture('project'));
   const base = result.findings[0];
   const levels = Object.keys(REACHABILITY_RANK);
-  assert.deepEqual([...levels].sort(), ['config-only', 'imported', 'named', 'not-imported', 'test-only', 'via-imported']);
+  assert.deepEqual([...levels].sort(), ['config-only', 'imported', 'incomplete', 'named', 'not-imported', 'test-only', 'via-imported']);
   const vex = toVex({ ...result, findings: levels.map((level, i) => ({ ...base, path: `node_modules/l${i}`, reachability: level })) }, '0.0.0-test');
   assertRefsResolve(vex);
   assert.equal(vex.vulnerabilities.length, levels.length);
@@ -247,15 +279,16 @@ test('the VEX assertion helper fails on a reference that matches no component', 
 test('VEX: hostile lockfile and advisory text stays inert JSON', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'sca-vex-hostile-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const evil = 'lodash\u001b]0;pwned\u0007\n::error::x';
+  // A name with control or format characters stops the scan (sca-triage-pr6-H1); these are printable ASCII.
+  const evil = 'lodash"]0;pwned<>&\'%0A::error::x';
   const long = 'x'.repeat(100000);
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'p\u001b[2J', dependencies: { foo: 'npm:lodash@1.0.0', '\u00e9\u202e': '1.0.0' } }));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'p\u001b[2J', dependencies: { foo: 'npm:lodash@1.0.0', "x~'!()*": '1.0.0' } }));
   writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({
     lockfileVersion: 3,
     packages: {
-      '': { name: 'p\u001b[2J', dependencies: { foo: 'npm:lodash@1.0.0', '\u00e9\u202e': '1.0.0' } },
+      '': { name: 'p\u001b[2J', dependencies: { foo: 'npm:lodash@1.0.0', "x~'!()*": '1.0.0' } },
       'node_modules/foo': { name: evil, version: '1.0.0' },
-      'node_modules/\u00e9\u202e': { version: '1.0.0' },
+      "node_modules/x~'!()*": { version: '1.0.0' },
     },
   }));
   const hostile = {
@@ -273,7 +306,7 @@ test('VEX: hostile lockfile and advisory text stays inert JSON', async (t) => {
   assert.doesNotMatch(text, /[\u0000-\u0009\u000b-\u001f]/); // only the file's own line breaks are raw
   const back = JSON.parse(text);
   assert.deepEqual(back, vex);
-  assert.deepEqual(back.components.map((c) => [c['bom-ref'], c.name]).sort(), [['node_modules/foo', evil], ['node_modules/\u00e9\u202e', '\u00e9\u202e']]);
+  assert.deepEqual(back.components.map((c) => [c['bom-ref'], c.name]).sort(), [['node_modules/foo', evil], ["node_modules/x~'!()*", "x~'!()*"]]);
   assert.ok(back.vulnerabilities.some((v) => v.source.url?.length > 100000));
   assert.ok(!back.vulnerabilities.some((v) => v.id === 'injected'));
   assert.deepEqual(back.vulnerabilities.filter((v) => v.id === 'GHSA-nourl').map((v) => v.source), [

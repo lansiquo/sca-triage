@@ -7,32 +7,90 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-12-02
+## [1.4.0] - 2026-12-21
 
 ### Security
-- Dependencies loaded only from built `dist/` or `build/` files, or files with an unusual
-  extension such as `.txt`, could rank `not-imported`. Those files are now read when the
-  project's code loads them by path inside the project; paths outside the project or into
-  `node_modules` remain excluded (GHSA-3hpw-xmwr-v8qh).
-- Reachability now also reads each scanned file as plain text so missed imports cannot silently
-  lower the gate ranking. Imports in comments or strings can therefore count as loaded.
-  Files over 2 MB remain unread. Extensionless files without a Node shebang are now read when
-  loaded by relative path or named as the project's `main` or `bin` (GHSA-3hpw-xmwr-v8qh).
-- Lockfiles now reject installed registry entries without a usable version, with exit code 2.
-  Git, `file:` and URL dependencies without a version still produce a warning and are skipped.
-  Projects with `npm-shrinkwrap.json` now exit 2 because npm installs from that file instead
-  of the supported `package-lock.json` (GHSA-3hpw-xmwr-v8qh).
-- Workspace patterns now match without regular-expression backtracking. Matching is unchanged
-  except that `**` also matches folder names containing a line break, as npm does. Patterns or
-  matched lockfile folder names over 8192 characters exit 2 (GHSA-3hpw-xmwr-v8qh).
-- Registry errors no longer disclose credentials or tokens from `SCA_TRIAGE_REGISTRY`.
-  They show only scheme, host and port, redact content after the host, and do not echo invalid
-  URLs. Exit-code definitions are unchanged (GHSA-3hpw-xmwr-v8qh).
+- Lockfiles: an installed entry with no usable version was skipped, with a warning that called it
+  a git, file or URL dependency, whenever its `resolved` value wasn't a registry tarball URL, even
+  when npm installs it from the registry. Such an entry now stops the scan with exit code 2. Git,
+  `file:` and URL dependencies with no version are still skipped with a warning
+  (GHSA-3hpw-xmwr-v8qh)
+- Lockfiles: in a project with an `npm-shrinkwrap.json`, which npm installs from instead of
+  `package-lock.json`, `scan`, `plan` and `fix` still read only `package-lock.json`, so the gate
+  could pass on a tree npm never installs. Such a project now stops with exit code 2
+  (GHSA-3hpw-xmwr-v8qh)
+- Workspaces: a crafted workspace pattern could make `scan`, `plan` and `fix` run for hours,
+  because patterns were matched with a regular expression that backtracks. They are now matched
+  without backtracking and match the same folders as before, except that `**` now also matches a
+  folder name with a line break, as npm does. A workspace pattern, or a lockfile folder matched
+  against one, longer than 8192 characters now stops with exit code 2 (GHSA-3hpw-xmwr-v8qh)
+- Registry: errors no longer print credentials or tokens from `SCA_TRIAGE_REGISTRY`. They show
+  only its scheme, host and port, with anything after the host as `***`, and an address that is
+  not a valid URL is no longer echoed. Exit codes are unchanged (GHSA-3hpw-xmwr-v8qh)
+- Reachability: a vulnerable package could rank below the default gate when its `require()` or
+  `import()` followed code the scanner misread, such as a division after a word like `return` used
+  as a property name. Every source file that is read is now also read as plain text, and a
+  `require()`, `import()` or `import ... from` of a package name written as a string counts as
+  loaded even when it sits in a comment or a string, so a reviewer may see a package marked loaded
+  that is not. A file over 2 MB is not read (GHSA-3hpw-xmwr-v8qh)
+- Reachability: an extensionless file without a Node shebang was never read, so a vulnerable
+  package only such a file loads could rank below the default gate. It is now read when a scanned
+  file requires it by a relative path, or when the project's `package.json` names it as `main` or
+  `bin` (GHSA-3hpw-xmwr-v8qh)
+- Reachability: a file the project's code loads by a relative path was not read when it sat in the
+  root `dist/` or `build/` folder or had an extension the scan doesn't list, so with `main.cjs`
+  running `require('./dist/entry.cjs')` or `require('./entry.txt')`, a vulnerable package only that
+  file loads ranked `not-imported`. Such a file is now read wherever it is inside the project and
+  whatever its extension; a load that leads outside the project or into `node_modules` is still
+  not read (GHSA-3hpw-xmwr-v8qh)
+- Reachability: one rule now decides each ranking from evidence. Only a load raises it: a literal
+  `require` or `import`, a `package.json` entry field, a file or preload a `node` script runs, or a
+  path into `node_modules/<package>`, which counts for that package without reading it. A file that
+  runtime code or an entry field loads counts as runtime code whatever its name, and so does a file
+  an npm script runs or preloads, except under the test scripts (`test`, `pretest`, `posttest`,
+  `test:*`) when no other script starts them. A script start (`npm`, `pnpm`, `yarn`, `node --run`)
+  the scan cannot prove, such as `npm run test:unit -w <name>` with a name it can't resolve, counts
+  the script it may start as runtime, with a warning. A `node` option or environment variable that
+  changes how node finds or loads code (`--preserve-symlinks`, `--preserve-symlinks-main`, `-C` or
+  `--conditions`, a type switch, policy, permission and snapshot options,
+  `NODE_PATH`, `NODE_PRESERVE_SYMLINKS` and `NODE_REPL_EXTERNAL_MODULE` set by a script or the env
+  file it names), or an option
+  the scan does not know, prints a warning and counts every script and test file as runtime code,
+  and a package they load by name for every installed copy of it. Every option and variable
+  `node --help` lists is in one of three classes (harmless, followed, cannot prove), and a test
+  fails when node lists one in none. A custom loader (`--loader`) is followed as a preload. A `#!`
+  line is read the way Linux runs it: on macOS, where the words after the interpreter are split
+  without `-S`, `#!/usr/bin/env node -r <package>` or a direct `node` path followed by spaced words
+  preloads that package, and the scan does not count it (a stated limit).
+  A `require`, `import` or recognised package name in a test file counts as loaded unless the
+  package is development-only for the project: the nearest `package.json` lists it only under
+  `devDependencies` and no production declaration reaches it. Any other command or `#!`
+  line the scan follows and cannot prove prints a warning and counts every script and test file in
+  the project as runtime code.
+  Nothing inside
+  `node_modules` or `.git` is read, so installing dependencies no longer changes a ranking. A path
+  named but not in the tree is a warning; something there that can't be read ranks findings not
+  shown loaded as `incomplete` (loaded), with the reason. A lockfile flag that isn't `true` or
+  `false` stops the scan with exit code 2 (GHSA-3hpw-xmwr-v8qh)
+- SBOM, `plan` and `fix`: a `file:` or link dependency on a local folder, which the scan checks
+  against advisories, was missing from the `--sbom` output, and `plan` and `fix` could propose
+  replacing it with a registry version. The SBOM now lists it, and `plan` and `fix` list it as a
+  local package they don't change (GHSA-3hpw-xmwr-v8qh)
+- Lockfiles and registry responses: malformed lockfile flags and registry responses with duplicate
+  keys now stop the scan with exit code 2. This covers a package `name` or `version` that is empty or
+  has characters outside printable ASCII, a folder path with invisible characters, a `bin` that
+  doesn't map command names to files, `workspaces` that aren't a list of patterns, and a key
+  repeated at any depth of a registry response (GHSA-3hpw-xmwr-v8qh)
+- Reachability: a package that code loads by name (a string that is exactly the package's name,
+  as a view engine setting is) could rank below the default gate when the scan misread text earlier
+  in the same file. Every string in a file's raw text, in quotes or a template literal without
+  `${}`, is now also checked for package names (a quoted one also with HTML character references
+  decoded, as JSX and markup attributes are, along with every string inside it, also in a markup
+  attribute value that spans lines), so a misreading earlier in the file no longer hides
+  such a load; a name in a comment now counts too, which can only raise a ranking
+  (GHSA-vgjq-gfc7-fjvv)
 
-Compatibility: the new opt-in outputs preserve exit-code definitions and the meaning of
-`--fail-on`. Security fixes can correctly change findings or turn invalid input into an error;
-scan outcomes are not guaranteed to match 1.3.0. Review gate expectations when updating.
-GHSA-vgjq-gfc7-fjvv was already fixed in 1.3.0.
+Compatibility: the new opt-in outputs preserve exit-code definitions and the meaning of `--fail-on`. Security fixes can correctly change findings or turn invalid input into an error; scan outcomes are not guaranteed to match 1.3.0. Review gate expectations when updating.
 
 ### Added
 - **CycloneDX SBOM from `scan` (`--sbom <file>`).** `sca-triage scan . --sbom sbom.json` writes
@@ -68,9 +126,6 @@ GHSA-vgjq-gfc7-fjvv was already fixed in 1.3.0.
   `plan` and `fix` reject the option. [F-1.2]
 
 ### Changed
-- CI now runs the pinned sast-triage Action as a source-security gate. [W-sca-triage-14]
-- The merged roadmap records SBOM, malicious-package and VEX progress and the planned
-  safeguards and gate-usability work. Future roadmap items are not shipped features. [#19, #21, #23]
 - **README: shorter and easier to follow.** It is now about half as long, at under 900 words. It
   opens with what the tool does, its status, the npm and GitHub Action quick start, the common
   commands, ranking, a short `fix` walkthrough, exit codes and the main limits. The detail moved,
@@ -118,11 +173,22 @@ GHSA-vgjq-gfc7-fjvv was already fixed in 1.3.0.
   not fail the test. A slowdown below both the growth limit and the ceiling still passes.
   [W-sca-triage-20]
 
+### Known issues
+- Known issue: a workspace or local folder whose name ends in `node_modules` and that holds a
+  package in a sub-folder (a lockfile path such as `x_node_modules/sub`) stops the scan with exit
+  code 2.
+- Known issue: a local folder package whose own `name` or `version` has characters outside
+  printable ASCII (for example an accented name) stops the scan with exit code 2; the folder's path
+  may use any visible characters.
+- Known issue: a package name that code builds from pieces (`'web-' + 'lib'`, a template literal
+  with `${}`, `.join()`), or writes only as text in JSX or in `.vue`, `.svelte` or `.astro` markup,
+  as an unquoted attribute value in that markup, or with character references in a Vue `{{ }}`
+  interpolation, does not count as `named`.
+
 ### Next
 - The SBOM still lacks dependency relationships, hashes and licences. F-2.5 plans relationships,
   integrity hashes and stated omissions; licence inventory is planned in F-3.4.
 - The malicious-package check does not skip withdrawn advisories yet (F-1.5).
-
 
 ## [1.3.0] - 2026-11-12
 

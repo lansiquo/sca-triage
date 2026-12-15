@@ -19,8 +19,9 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const text = (value) => typeof value === 'string' && value !== '';
 
 // JSON.parse keeps the last of two equal keys, so a record could say one thing to this tool
-// and another to a different reader. Runs on text JSON.parse already accepted, in one pass.
-function checkStructure(source) {
+// and another to a different reader. One pass over the text; on text that is not JSON it stops at
+// the end, and JSON.parse rejects it after. Registry responses are checked with it too (advisories.js).
+export function checkStructure(source) {
   const stack = [];
   for (let i = 0; i < source.length; i++) {
     const c = source[i];
@@ -31,7 +32,7 @@ function checkStructure(source) {
     else if (c === ',' && stack.at(-1)) stack.at(-1).key = true;
     else if (c === '"') {
       let end = i + 1;
-      while (source[end] !== '"') end += source[end] === '\\' ? 2 : 1;
+      while (end < source.length && source[end] !== '"') end += source[end] === '\\' ? 2 : 1;
       const top = stack.at(-1);
       if (top?.key) {
         const key = JSON.parse(source.slice(i, end + 1));

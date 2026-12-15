@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { triage, pickSafeVersion, priorityFor, gateFails, affects, MAX_TARGET_CHECKS, mapLimit } from '../src/triage.js';
 import { planFixes, applyFixes } from '../src/fix.js';
 import { formatMarkdown } from '../src/report.js';
@@ -63,6 +66,32 @@ test('triage ranks findings and the gate fails only on P1 by default', async () 
   assert.equal(gateFails(r, 'P1'), true);
   assert.equal(gateFails({ findings: r.findings.filter((f) => f.priority !== 'P1') }, 'P1'), false);
   assert.equal(gateFails(r, 'none'), false);
+});
+
+// "Build config only" is for development-only packages: the lockfile marks them dev, and no manifest's
+// dependencies, optionalDependencies or peerDependencies lead to them. A dependencies package a
+// config file loads is runtime code whatever its lockfile dev flag says; a devDependencies one stays
+// build config. A test file's load follows the nearest package.json and never the dev flag: web-lib is
+// under dependencies, so it counts (the production rule).
+test('a dependencies package never ranks config-only or test-only because the lockfile marks it dev', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'sca-triage-dev-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(FIXTURE, dir, { recursive: true });
+  const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+  const write = (files, dev) => {
+    lock.packages['node_modules/web-lib'].dev = dev;
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+    for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+  };
+  const levels = async () => Object.fromEntries((await triage(dir, { ...lookups, advisoryLookup: async () => ({ ...ADVISORIES, 'web-lib': [{ ...ADVISORIES.parser[0], vulnerableVersions: '<2.0.1' }] }) }))
+    .findings.filter((f) => f.path === 'node_modules/web-lib' || f.path === 'node_modules/test-lib').map((f) => [f.package, `${f.reachability} ${f.priority}`]));
+  for (const dev of [true, false, undefined]) {
+    // The config file alone: runtime code that requires it makes it runtime code (see evidence.js).
+    write({ 'src/index.js': '', 'src/vite.config.js': "require('web-lib');\nrequire('test-lib');\n", 'test/app.test.js': '' }, dev);
+    assert.deepEqual(await levels(), { 'web-lib': 'imported P1', 'test-lib': 'config-only P2' }, `config, dev ${dev}`);
+    write({ 'src/index.js': '', 'src/vite.config.js': '', 'test/app.test.js': "require('web-lib');\n" }, dev);
+    assert.equal((await levels())['web-lib'], 'imported P1', `test, dev ${dev}`);
+  }
 });
 
 test('fix plan pins direct deps and overrides transitive ones with one target', async () => {
