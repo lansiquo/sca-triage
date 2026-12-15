@@ -7,81 +7,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Added
-- **CycloneDX SBOM from `scan` (`--sbom <file>`).** `sca-triage scan . --sbom sbom.json` writes
-  a CycloneDX 1.5 JSON SBOM built from `package-lock.json`, without running npm: one component
-  per installed copy, with `name`, `version`, a `purl` (`pkg:npm/%40scope/name@1.0.0`, under the
-  real name for an aliased copy) and a `bom-ref` that is the copy's lockfile path, so two copies of
-  one package and version stay apart. The exit code and the other output don't change, and a
-  failed scan exits with code 2 and writes no SBOM. `plan` and `fix` reject the option. [F-1.1]
-- **CycloneDX VEX from `scan` (`--vex <file>`).** `sca-triage scan . --vex vex.json` writes a
-  CycloneDX 1.5 JSON VEX file with one `vulnerabilities` entry per advisory of each finding (as
-  many as `summary.advisories`), each with the advisory ID, its source URL and an `affects[].ref`
-  to the copy's component, which has the `bom-ref` and `purl` the SBOM gives it. Every entry has
-  `analysis.state` `in_triage` and no justification, at every reachability level, and
-  `analysis.detail` names the level and says the analysis is import-level, not a call graph: the
-  `analysis.state` is never `not_affected`. Advisory IDs and URLs are copied as given and may
-  contain that text. The exit code and the other output don't change. `--vex`, `--sbom` and
-  `--markdown` must name different files: equal paths, symbolic links in any path component and
-  hard links to the same existing file exit 2 before any output is written. A failed scan exits
-  with code 2 and writes no VEX.
-  `plan` and `fix` reject the option. [F-1.2]
-- **Malicious-package flag from local OSV advisories (`--malicious-advisories <dir>`).** `scan`
-  reads the OSV files in a folder you supply, with no download, and lists every installed copy
-  that a `MAL-` record for npm names, by real package name and by `versions` or a `SEMVER` range,
-  in a "Malicious packages" section of the console and Markdown output and a `malicious` list in
-  `--json`. A range it can't read counts as a match, with a warning. Matches don't change the exit
-  code; the gate still follows `--fail-on`. A missing folder, a symbolic link in it, or a file over
-  2 MB, not UTF-8 JSON, with a repeated key, nested over 64 levels or not an OSV record exits 2.
-  [F-1.3]
-
-### Changed
-- **README: shorter and easier to follow.** It is now about half as long, at under 900 words. It
-  opens with what the tool does, its status, the npm and GitHub Action quick start, the common
-  commands, ranking, a short `fix` walkthrough, exit codes and the main limits. The detail moved,
-  unchanged in meaning, to two new pages: `docs/usage.md` has every option, the reachability
-  levels, `fix` step by step with its failure handling, the full exit-code list and the full
-  limits, including registry retries and `SCA_TRIAGE_REGISTRY`; `docs/example-nodegoat.md` has the
-  OWASP NodeGoat run with its commands and output. No behavior changed. [W-sca-triage-22]
-- Releases: a GitHub workflow now publishes each stable release to npm when its GitHub release is
-  published, with npm trusted publishing (no stored token) and provenance, so npm shows the commit
-  a version was built from. Stable means a `vX.Y.Z` tag (SemVer, no leading zeros) that is not a
-  draft or prerelease. A version is published only if it is higher than npm's `latest`, and it is
-  refused when `latest` cannot be read. The workflow then moves the `v1` tag to the release, only
-  forwards and only for 1.x versions; if GitHub refuses that push, the job fails and prints the
-  command that moves `v1` by hand. [W-sca-triage-11]
-
-### Fixed
-- `scan` now rejects output options that name the same file through a symbolic or hard link,
-  before writing any output. For example, `--sbom real/out.json --vex link/out.json` exits 2
-  when `link` points to `real`, preserving any existing file. [W-sca-triage-F-1.2]
-- README: rewritten for new users. It opens with the problem and a quick start, says each thing
-  once instead of repeating this changelog, and corrects statements that were wrong: registry
-  responses are retried for 429, 500, 502, 503 and 504, for example, not for every 5xx. The
-  release checks and how to run from a clone moved to a new CONTRIBUTING.md, which also covers the
-  tests; internal detail moved to ARCHITECTURE.md. [W-sca-triage-13]
-- Tests: the hostile-input (no ReDoS) test no longer fails because a CI runner is slow. It required
-  the scan to finish in under 1000 ms, and took 1150 ms on one Windows runner for a commit that
-  changed only documentation. It now checks growth instead: 16 times the input must take less than
-  64 times as long, a growth exponent below 1.5 (linear is 1, quadratic 2). It times only the
-  import finder on strings in memory, so file reads and their delays are not timed. It repeats the
-  scan, the same number of times for both sizes, until the fastest run of each size lasts at least
-  250 ms, so a clock that ticks only every 16 or 32 ms cannot give a zero, and one 32 ms tick is
-  at most 13% of a counted run. It takes the fastest of up to 7 runs per size, taking turns, so a busy CPU or a pause that lengthens
-  some runs does not fail it, as long as at least one run per size is not slowed. A planted
-  quadratic rescan of the text fails it; a slowdown that adds only a little super-linear work can
-  stay below 1.5 and pass. [W-sca-triage-16]
-- Tests: the hostile-input (no ReDoS) test passed a large slowdown whose extra work is capped per
-  position, because such work grows linearly with the input. Letting the comment gap of the
-  scanner's fallback patterns run 40,000 characters instead of 400 made the old test take 3.6 s
-  instead of under 0.3 s, which its 1000 ms limit caught, but the growth check passed it at an
-  exponent of 1.26. Beside the growth check, each input now has an absolute time ceiling: the
-  fastest run of each size must take under 4500 ms per MB per scan, about 10 times the old limit
-  (1000 ms for 2.2 MB). Unchanged, the slowest input took about 150 ms per MB on Linux; with the
-  40,000-character gap it took about 11,800 ms per MB, and the test now fails. A run over the
-  ceiling is retried like one over the growth limit, up to 7 runs per size, so one slowed run does
-  not fail the test. A slowdown below both the growth limit and the ceiling still passes.
-  [W-sca-triage-20]
+## [1.4.0] - 2026-12-21
 
 ### Security
 - Lockfiles: an installed entry with no usable version was skipped, with a warning that called it
@@ -164,6 +90,89 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   such a load; a name in a comment now counts too, which can only raise a ranking
   (GHSA-vgjq-gfc7-fjvv)
 
+Compatibility: the new opt-in outputs preserve exit-code definitions and the meaning of `--fail-on`. Security fixes can correctly change findings or turn invalid input into an error; scan outcomes are not guaranteed to match 1.3.0. Review gate expectations when updating.
+
+### Added
+- **CycloneDX SBOM from `scan` (`--sbom <file>`).** `sca-triage scan . --sbom sbom.json` writes
+  a CycloneDX 1.5 JSON SBOM built from `package-lock.json`, without running npm: one component
+  per installed copy, with `name`, `version`, a `purl` (`pkg:npm/%40scope/name@1.0.0`, under the
+  real name for an aliased copy) and a `bom-ref` that is the copy's lockfile path, so two copies of
+  one package and version stay apart. Successful output writes preserve the scan's exit code
+  and other output. Input or analysis failures before output writing exit 2 without writing
+  an SBOM. Later output-write failures can leave earlier files, as described below.
+  `plan` and `fix` reject the option. [F-1.1]
+- **Malicious-package flag from local OSV advisories (`--malicious-advisories <dir>`).** `scan`
+  reads the OSV files in a folder you supply, with no download, and lists every installed copy
+  that a `MAL-` record for npm names, by real package name and by `versions` or a `SEMVER` range,
+  in a "Malicious packages" section of the console and Markdown output and a `malicious` list in
+  `--json`. A range it can't read counts as a match, with a warning. Matches don't change the exit
+  code; the gate still follows `--fail-on`. A missing folder, a symbolic link in it, or a file over
+  2 MB, not UTF-8 JSON, with a repeated key, nested over 64 levels or not an OSV record exits 2.
+  [F-1.3]
+- **CycloneDX VEX from `scan` (`--vex <file>`).** `sca-triage scan . --vex vex.json` writes a
+  CycloneDX 1.5 JSON VEX file with one `vulnerabilities` entry per advisory of each finding (as
+  many as `summary.advisories`), each with the advisory ID, its source URL and an `affects[].ref`
+  to the copy's component, which has the `bom-ref` and `purl` the SBOM gives it. Every entry has
+  `analysis.state` `in_triage` and no justification, at every reachability level, and
+  `analysis.detail` names the level and says the analysis is import-level, not a call graph: the
+  `analysis.state` is never `not_affected`. Advisory IDs and URLs are copied as given and may
+  contain that text. Successful output writes preserve the scan's exit code and other output.
+  `--vex`, `--sbom` and `--markdown` must name different files: equal destinations, including
+  symbolic or hard links identifying the same file, exit 2 before any output is written.
+  Linked directories with distinct destinations are allowed. Input or analysis failures before
+  output writing exit 2 without writing SBOM or VEX files. Outputs are written sequentially:
+  SBOM, then VEX, then Markdown. A later output-write failure exits 2 but can leave earlier files;
+  output writing is not atomic.
+  `plan` and `fix` reject the option. [F-1.2]
+
+### Changed
+- **README: shorter and easier to follow.** It is now about half as long, at under 900 words. It
+  opens with what the tool does, its status, the npm and GitHub Action quick start, the common
+  commands, ranking, a short `fix` walkthrough, exit codes and the main limits. The detail moved,
+  unchanged in meaning, to two new pages: `docs/usage.md` has every option, the reachability
+  levels, `fix` step by step with its failure handling, the full exit-code list and the full
+  limits, including registry retries and `SCA_TRIAGE_REGISTRY`; `docs/example-nodegoat.md` has the
+  OWASP NodeGoat run with its commands and output. No behavior changed. [W-sca-triage-22]
+- Releases: a GitHub workflow now publishes each stable release to npm when its GitHub release is
+  published, with npm trusted publishing (no stored token) and provenance, so npm shows the commit
+  a version was built from. Stable means a `vX.Y.Z` tag (SemVer, no leading zeros) that is not a
+  draft or prerelease. A version is published only if it is higher than npm's `latest`, and it is
+  refused when `latest` cannot be read. The workflow then moves the `v1` tag to the release, only
+  forwards and only for 1.x versions; if GitHub refuses that push, the job fails and prints the
+  command that moves `v1` by hand. [W-sca-triage-11]
+
+### Fixed
+- `scan` now rejects output options that name the same file through a symbolic or hard link,
+  before writing any output. For example, `--sbom real/out.json --vex link/out.json` exits 2
+  when `link` points to `real`, preserving any existing file. [W-sca-triage-F-1.2]
+- README: rewritten for new users. It opens with the problem and a quick start, says each thing
+  once instead of repeating this changelog, and corrects statements that were wrong: registry
+  responses are retried for 429, 500, 502, 503 and 504, for example, not for every 5xx. The
+  release checks and how to run from a clone moved to a new CONTRIBUTING.md, which also covers the
+  tests; internal detail moved to ARCHITECTURE.md. [W-sca-triage-13]
+- Tests: the hostile-input (no ReDoS) test no longer fails because a CI runner is slow. It required
+  the scan to finish in under 1000 ms, and took 1150 ms on one Windows runner for a commit that
+  changed only documentation. It now checks growth instead: 16 times the input must take less than
+  64 times as long, a growth exponent below 1.5 (linear is 1, quadratic 2). It times only the
+  import finder on strings in memory, so file reads and their delays are not timed. It repeats the
+  scan, the same number of times for both sizes, until the fastest run of each size lasts at least
+  250 ms, so a clock that ticks only every 16 or 32 ms cannot give a zero, and one 32 ms tick is
+  at most 13% of a counted run. It takes the fastest of up to 7 runs per size, taking turns, so a busy CPU or a pause that lengthens
+  some runs does not fail it, as long as at least one run per size is not slowed. A planted
+  quadratic rescan of the text fails it; a slowdown that adds only a little super-linear work can
+  stay below 1.5 and pass. [W-sca-triage-16]
+- Tests: the hostile-input (no ReDoS) test passed a large slowdown whose extra work is capped per
+  position, because such work grows linearly with the input. Letting the comment gap of the
+  scanner's fallback patterns run 40,000 characters instead of 400 made the old test take 3.6 s
+  instead of under 0.3 s, which its 1000 ms limit caught, but the growth check passed it at an
+  exponent of 1.26. Beside the growth check, each input now has an absolute time ceiling: the
+  fastest run of each size must take under 4500 ms per MB per scan, about 10 times the old limit
+  (1000 ms for 2.2 MB). Unchanged, the slowest input took about 150 ms per MB on Linux; with the
+  40,000-character gap it took about 11,800 ms per MB, and the test now fails. A run over the
+  ceiling is retried like one over the growth limit, up to 7 runs per size, so one slowed run does
+  not fail the test. A slowdown below both the growth limit and the ceiling still passes.
+  [W-sca-triage-20]
+
 ### Known issues
 - Known issue: a workspace or local folder whose name ends in `node_modules` and that holds a
   package in a sub-folder (a lockfile path such as `x_node_modules/sub`) stops the scan with exit
@@ -175,6 +184,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with `${}`, `.join()`), or writes only as text in JSX or in `.vue`, `.svelte` or `.astro` markup,
   as an unquoted attribute value in that markup, or with character references in a Vue `{{ }}`
   interpolation, does not count as `named`.
+
+### Next
+- The SBOM still lacks dependency relationships, hashes and licences. F-2.5 plans relationships,
+  integrity hashes and stated omissions; licence inventory is planned in F-3.4.
+- The malicious-package check does not skip withdrawn advisories yet (F-1.5).
 
 ## [1.3.0] - 2026-11-12
 
@@ -373,7 +387,8 @@ fixed release) instead of 3.
 - GitHub Action (`lansiquo/sca-triage@v1`).
 - A lab app with known-vulnerable dependencies (`lab/`) to try it on (removed in 1.2.1).
 
-[Unreleased]: https://github.com/lansiquo/sca-triage/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/lansiquo/sca-triage/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/lansiquo/sca-triage/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/lansiquo/sca-triage/compare/v1.2.4...v1.3.0
 [1.2.4]: https://github.com/lansiquo/sca-triage/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/lansiquo/sca-triage/compare/v1.2.2...v1.2.3

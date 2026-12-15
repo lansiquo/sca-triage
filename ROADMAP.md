@@ -17,9 +17,8 @@ deployment, workflow, hosting, release or trust-boundary change.
 
 ## Where it stands today
 
-- The version on the default branch is 1.3.0 (`package.json:3`), the latest GitHub release is
-  `v1.3.0`, and 1.3.0 is on npm (`README.md:16-18`). A 1.3.1 security release
-  is pending.
+- The version on the default branch is 1.4.0 (`package.json:3`); the latest GitHub release is
+  `v1.3.0`, and 1.3.0 is on npm (`README.md:16-18`). The 1.4.0 release is pending.
 - Commands: `scan`, `plan` and `fix` (`bin/sca-triage.js:14-17`). The GitHub Action runs `scan`
   only, with two inputs, `path` and `fail-on` (`action.yml:6-12`).
 - Input: npm projects with `package-lock.json` v2 or v3 only (`README.md:127`).
